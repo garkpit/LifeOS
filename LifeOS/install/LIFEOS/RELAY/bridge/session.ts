@@ -24,6 +24,7 @@ import { eventsFromStreamLine, type AgentEvent } from "./progress.ts";
 import { isAudio, transcribeAudio } from "./voice.ts";
 import { YESNO_MARK } from "./tapback.ts";
 import { SettingsStore, type ChatSettings } from "./settings.ts";
+import { contextStamp, staticBlock, turnMemory } from "./lifeos-context.ts";
 import { replyLineWith, stampInboundWith, TimeLog } from "./timestamp.ts";
 import { getClaudeDir } from "../../TOOLS/Paths.ts";
 import { run as loadLifeosMemory } from "../../../hooks/LoadMemory.hook.ts";
@@ -779,14 +780,19 @@ export async function askDA(sender: string, prompt: string, cfg: Config, opts: {
     ...(resume === undefined ? {} : { resume }),
     ...(memory === undefined ? {} : { memory }),
   });
-  const contextualPrompt = turn.prompt;
-  const turnLog = memory?.turnLogger();
-  const systemPromptText = withOnePager(textSystemPrompt(textingSoul(turn.history), toolContract, loadLifeosMemory({ forText: true })), sender, cfg);
   const settings = CHAT_SETTINGS.read();
+  // Relay+ (ISC-43, ISC-44): LifeOS context the run does not already get (lifeos-context.ts). With desk settings off,
+  // memory relevant to this message goes on the turn, ahead of it.
+  const relevant = await turnMemory(prompt, { deskContext: settings.deskHooks, log });
+  const contextualPrompt = relevant ? `${relevant}\n\n${turn.prompt}` : turn.prompt;
+  const turnLog = memory?.turnLogger();
+  const lifeosBlock = staticBlock(LIFEOS_ROOT, { deskContext: settings.deskHooks, daName: getDAName(), principalName: getPrincipalName() });
+  const systemPromptText = `${withOnePager(textSystemPrompt(textingSoul(turn.history), toolContract, loadLifeosMemory({ forText: true })), sender, cfg)}${lifeosBlock ? `\n\n${lifeosBlock}` : ""}`;
   const baseArgs = runArgs(systemPromptText, settings);
   // Everything that shapes the process besides its session. A warm run whose fingerprint no longer matches (a new
   // model, a changed system prompt or guard) is closed, and the conversation resumes in a new one (ISC-17, ISC-45).
-  const fingerprint = runFingerprint(baseArgs, env);
+  // The prompt's own text is left out of the fingerprint; the stamp of the context files it is built from is not.
+  const fingerprint = runFingerprint(baseArgs, env, contextStamp(LIFEOS_ROOT));
   let run = warmRun && warmRun.fingerprint === fingerprint ? warmRun : undefined;
   if (warmRun && !run) { log("run_respawn", { sender, why: "fingerprint" }); POOL.close(key, "fingerprint"); }
   const warm = run !== undefined;

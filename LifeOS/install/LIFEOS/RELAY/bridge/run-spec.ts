@@ -88,10 +88,11 @@ export function runEnvFacts(env: Record<string, string | undefined>): [string, s
  * (Mmm, 2026-12-05 08:16). A policy change (soul, tools, guard source) already moves the conversation to a new run key
  * (session.ts policyFingerprint); fresh context reaches the next run opened after keep-ready.
  */
-export function runFingerprint(args: string[], env: Record<string, string | undefined>): string {
+export function runFingerprint(args: string[], env: Record<string, string | undefined>, contextStamp = ""): string {
   const i = args.indexOf("--append-system-prompt");
   const stable = i >= 0 ? [...args.slice(0, i + 1), "<prompt>", ...args.slice(i + 2)] : args;
-  return createHash("sha256").update(JSON.stringify(stable)).update(JSON.stringify(runEnvFacts(env))).digest("hex").slice(0, 16);
+  // Relay+ (ISC-45): lifeos-context.ts contextStamp, so a changed identity, TELOS or memory file means a fresh run.
+  return createHash("sha256").update(JSON.stringify(stable)).update(JSON.stringify(runEnvFacts(env))).update(contextStamp).digest("hex").slice(0, 16);
 }
 
 /** A `--resume` of a session the CLI no longer has fails with this on stderr (ISC-15). */
