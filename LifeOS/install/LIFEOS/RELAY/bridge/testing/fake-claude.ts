@@ -15,11 +15,15 @@
  *   long         reply with about 9 000 characters
  *   bg <ms>      start a background task, answer "launched", and after <ms> report it in a turn of its own
  *   slow <ms>    stream the reply word by word, <ms> apart (streaming tests)
+ *   guarded <cmd>  try a Bash call through the real texting guard (FAKE_CLAUDE_GUARD, run as the CLI runs a
+ *                PreToolUse hook): "ran: <cmd>" if it allows, "held: … Run it?" if it holds, and remember the held call
+ *   Approved. …  the bridge's continuation after a yes: re-issue the remembered held call, byte for byte
  *   anything     "new: <text>" on the first turn of a fresh session, otherwise "continuing: <text>"
  * `--resume gone-session` fails the way the CLI does when the session no longer exists.
  */
 import { appendFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 
 const args = process.argv.slice(2);
 if (args.includes("--version")) { console.log("0.0.0 (stand-in Claude Code)"); process.exit(0); }
@@ -66,6 +70,19 @@ async function turn(reply: string, delayMs = 0, userText?: string): Promise<void
   emit({ type: "result", subtype: "success", is_error: false, result: reply, duration_ms: Date.now() - started, num_turns: 1, permission_denials: [], total_cost_usd: 0 });
 }
 
+/** The held call this process remembers, as a warm run's model does between turns. */
+let heldCall: string | null = null;
+/** One Bash call through the texting guard, the way the CLI runs a PreToolUse hook: exit 0 allows, exit 2 denies. */
+function toolCall(command: string): string {
+  const hook = process.env.FAKE_CLAUDE_GUARD;
+  if (!hook) return "no guard configured";
+  const r = spawnSync("bun", [hook, "--relay"], { input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, session_id: sessionId, cwd: process.cwd() }), env: process.env, encoding: "utf8" });
+  if (r.status === 0) { heldCall = null; log({ ran: command }); return `ran: ${command}`; }
+  heldCall = command;
+  log({ denied: command, why: String(r.stderr).slice(0, 40) });
+  return `held: ${String(r.stderr).split("]")[0]}]. Shall I run it?`;
+}
+
 async function answer(given: string): Promise<void> {
   // A time line (Relayer's "[Sent …]" or Relay+'s "[Thu 3 Dec …]") sits above what the person wrote; keep them apart.
   const stamped = /^\[[^\]\n]*\]\n+/.exec(given);
@@ -92,6 +109,9 @@ async function answer(given: string): Promise<void> {
     }, Number(bg[1]));
     return;
   }
+  const guarded = /^guarded (.+)$/s.exec(text);
+  if (guarded) return turn(toolCall(guarded[1]!), 0, given);
+  if (text.startsWith("Approved.")) return turn(heldCall ? toolCall(heldCall) : "nothing was held", 0, given);
   const slow = /^slow (\d+)$/.exec(text);
   if (slow) return turn("one two three four five six seven eight", Number(slow[1]), given);
   const reply = text === "long" ? `${"word ".repeat(1200)}\n\n${"more ".repeat(600)}`.trim() : `${resumed || nth > 1 ? "continuing" : "new"}: ${text}`;
