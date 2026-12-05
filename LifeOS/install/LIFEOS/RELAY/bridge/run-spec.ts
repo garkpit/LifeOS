@@ -2,6 +2,7 @@
  * run-spec.ts — the argv and environment of a Relay+ warm run (ISC-11), as pure functions so they can be tested
  * without loading the bridge. session.ts supplies the guard registration, tool list, state folder and thread key.
  */
+import { createHash } from "node:crypto";
 
 export interface RunArgsInput {
   systemPrompt: string;
@@ -62,6 +63,19 @@ export function runEnv(base: Record<string, string | undefined>, input: RunEnvIn
 /** The part of a run's environment that changes what it may do; a change starts a new run (part of the fingerprint). */
 export function runEnvFacts(env: Record<string, string | undefined>): [string, string | undefined][] {
   return Object.entries(env).filter(([k]) => k.startsWith("LIFEOS_TEXTING_") || k === "LIFEOS_NOTIFICATION_CHANNEL" || k === "ENABLE_TOOL_SEARCH").sort(([a], [b]) => a.localeCompare(b));
+}
+
+/**
+ * What an open run was started with that a new text must match, or the run is replaced (ISC-17): model, guard
+ * registration, tool list, MCP lockout and the guard's environment. The appended system prompt is left out: it carries
+ * the one-pager and memory, which are rebuilt between texts, so hashing it respawned a warm run cold mid-conversation
+ * (Mmm, 2026-12-05 08:16). A policy change (soul, tools, guard source) already moves the conversation to a new run key
+ * (session.ts policyFingerprint); fresh context reaches the next run opened after keep-ready.
+ */
+export function runFingerprint(args: string[], env: Record<string, string | undefined>): string {
+  const i = args.indexOf("--append-system-prompt");
+  const stable = i >= 0 ? [...args.slice(0, i + 1), "<prompt>", ...args.slice(i + 2)] : args;
+  return createHash("sha256").update(JSON.stringify(stable)).update(JSON.stringify(runEnvFacts(env))).digest("hex").slice(0, 16);
 }
 
 /** A `--resume` of a session the CLI no longer has fails with this on stderr (ISC-15). */

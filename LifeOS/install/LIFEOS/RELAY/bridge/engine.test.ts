@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CAP_MS, BACKGROUND_CAP_NOTE, KEEP_READY_MS, RunPool, type RunMeta, type RunSpec, type TurnEnd } from "./engine.ts";
-import { isLostSession, runArgs, runEnv } from "./run-spec.ts";
+import { isLostSession, runArgs, runEnv, runFingerprint } from "./run-spec.ts";
 import { TelegramClient } from "./telegram.ts";
 import { FakeTelegram, FAKE_TOKEN } from "./testing/FakeTelegram.ts";
 
@@ -60,6 +60,18 @@ test("ISC-11: argv keeps the guard, strict empty MCP and the tool list, adds str
   const env = runEnv({ ANTHROPIC_API_KEY: "k", ANTHROPIC_AUTH_TOKEN: "t", ANTHROPIC_BASE_URL: "u", CLAUDECODE: "1", PATH: "/bin" }, { sender: "tg:1", threadKey: "tg:1:t", stateDir: "/state" });
   for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDECODE"]) expect(k in env).toBe(false);
   expect(env).toMatchObject({ PATH: "/bin", LIFEOS_TEXTING_SESSION: "tg:1", LIFEOS_TEXTING_STATE: "/state", LIFEOS_TEXTING_GUARD_OWNED: "1", LIFEOS_NOTIFICATION_CHANNEL: "headless" });
+});
+
+test("ISC-17: the run fingerprint ignores the rebuilt prompt context but changes with model, guard, tools or guard env", () => {
+  const env = runEnv({}, { sender: "tg:1", threadKey: "tg:1:t", stateDir: "/state" });
+  const fp = (o: { prompt?: string; model?: string; guard?: string; tools?: string }, e = env) =>
+    runFingerprint(runArgs({ systemPrompt: o.prompt ?? "soul + one-pager at 08:15", model: o.model ?? "opus", guardSettings: o.guard ?? GUARD, allowedTools: o.tools ?? TOOLS }), e);
+  const base = fp({});
+  expect(fp({ prompt: "soul + one-pager at 08:16, memory edited" })).toBe(base);
+  expect(fp({ model: "sonnet" })).not.toBe(base);
+  expect(fp({ guard: GUARD.replace("--relay", "--relay --strict") })).not.toBe(base);
+  expect(fp({ tools: "Read Grep" })).not.toBe(base);
+  expect(fp({}, { ...env, LIFEOS_TEXTING_STATE: "/other" })).not.toBe(base);
 });
 
 test("one warm process answers successive texts in its session, with the API key scrubbed", async () => {

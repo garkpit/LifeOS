@@ -18,7 +18,7 @@ import { ConversationStore } from "./conversation.ts";
 import { recordEvent } from "./record.ts";
 import { THREAD_RULES, buildTurn, isMailToolCall, maskCodes, maskSeenCodes, type PrincipalThread, type TurnHistory } from "./thread.ts";
 import { RunPool, type RunMeta } from "./engine.ts";
-import { isLostSession, runArgs as buildRunArgs, runEnv as buildRunEnv, runEnvFacts } from "./run-spec.ts";
+import { isLostSession, runArgs as buildRunArgs, runEnv as buildRunEnv, runFingerprint } from "./run-spec.ts";
 import { CONTINUITY_CONTRACT, DELIVERED_HISTORY, completionRepairPrompt, needsCompletionRepair, parseAgentEnvelope, sessionKey, textSystemPrompt, toolMap } from "./agent-context.ts";
 import { eventsFromStreamLine, type AgentEvent } from "./progress.ts";
 import { isAudio, transcribeAudio } from "./voice.ts";
@@ -744,7 +744,7 @@ export async function askDA(sender: string, prompt: string, cfg: Config, opts: {
   const baseArgs = runArgs(systemPromptText, configuredModel());
   // Everything that shapes the process besides its session. A warm run whose fingerprint no longer matches (a new
   // model, a changed system prompt or guard) is closed, and the conversation resumes in a new one (ISC-17, ISC-45).
-  const fingerprint = createHash("sha256").update(JSON.stringify(baseArgs)).update(JSON.stringify(runEnvFacts(env))).digest("hex").slice(0, 16);
+  const fingerprint = runFingerprint(baseArgs, env);
   let run = warmRun && warmRun.fingerprint === fingerprint ? warmRun : undefined;
   if (warmRun && !run) { log("run_respawn", { sender, why: "fingerprint" }); POOL.close(key, "fingerprint"); }
   const warm = run !== undefined;
