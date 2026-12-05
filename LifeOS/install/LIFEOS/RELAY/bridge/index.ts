@@ -16,8 +16,8 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { Spectrum, markdown, text, typing } from "spectrum-ts";
 import { imessage } from "spectrum-ts/providers/imessage";
-import { admit, askDA, confirmIsOpen, forgetSession, heldSummary, ingestAttachment, invariant, loadConfig, loadEnv, log, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
-import { HELD_ACTION_MARK, type IncomingMessage, type MessageSpace } from "./handler.ts";
+import { admit, askDA, confirmIsOpen, enableWarmRuns, forgetSession, heldSummary, ingestAttachment, invariant, loadConfig, loadEnv, log, onBackgroundReport, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
+import { HELD_ACTION_MARK, stripTerminalCodes, type IncomingMessage, type MessageSpace } from "./handler.ts";
 import { auditFact, LinqClient, linqVoiceClient, mapEvent } from "./linq.ts";
 import { InboxLink } from "./inbox-link.ts";
 import { bridgeToken } from "../worker/deploy.ts";
@@ -25,7 +25,7 @@ import { callTranscript, callTurn } from "./call-turns.ts";
 import { countBridges, HEALTH_PROMPT, HEALTH_SENDER, startHealthCheck, writeHealthEvent } from "./health.ts";
 import { synthesizeSpeech } from "./voice.ts";
 import { remoteLinks } from "./remote-links.ts";
-import { CONVERSATIONS, ConversationStore } from "./conversation.ts";
+import { CONVERSATIONS, ConversationStore, recordSend } from "./conversation.ts";
 import { syncContactChannels } from "./contacts-sync.ts";
 import { handleMessage } from "./handler.ts";
 import { closeLostTurns, followGuardLog, useWorkerSinks } from "./record.ts";
@@ -42,7 +42,7 @@ function ringOfSender(handle: string): number {
 import { hydrateConversation, providerClient } from "./provider-context.ts";
 import { remoteClient, sendNativeVoice } from "./voice-send.ts";
 import { HerdrMirror } from "./herdr.ts";
-import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, resolvePrincipalThread } from "./thread.ts";
+import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, redactSecrets, resolvePrincipalThread } from "./thread.ts";
 import { inferenceSummarizer } from "./compactor.ts";
 import { exitWhenOrphaned } from "./orphan.ts";
 import { relaySend } from "./send.ts";
@@ -110,7 +110,7 @@ process.on("exit", () => principalMemory.close());
 const ratchet = serviceRatchet();
 // Relay F26: one real turn through this process's own spawn path, two minutes after start and then hourly.
 startHealthCheck({
-  ask: () => { forgetSession(HEALTH_SENDER); return askDA(HEALTH_SENDER, HEALTH_PROMPT, cfg); },
+  ask: () => { forgetSession(HEALTH_SENDER); return askDA(HEALTH_SENDER, HEALTH_PROMPT, cfg, { oneShot: true }); },
   bridges: countBridges, emit: writeHealthEvent, log,
 });
 
@@ -242,6 +242,19 @@ if (transport === "telegram") {
   const tg = new TelegramClient({ token, log });
   await tg.me();
   log("stream_connected", { transport });
+  // Relay+ (ISC-11, ISC-16): runs stay warm between texts, and a background task's report (a result no text asked
+  // for) goes to the conversation it belongs to as a new message, through the same redaction and record as a reply.
+  enableWarmRuns();
+  onBackgroundReport((meta, raw) => {
+    if (!meta.thread || !TG_HANDLE.test(meta.sender)) { log("background_report_dropped", { reason: "not a Telegram conversation" }); return; }
+    const chatId = meta.sender.slice("tg:".length);
+    const body = stripTerminalCodes(redactSecrets(raw));
+    if (!body.trim()) return;
+    void recordSend(conversations, meta.sender, meta.thread, body, "reply", () => {
+      const { text, markup } = replyMarkup(body, HELD_ACTION_MARK);
+      return tg.sendText(chatId, text, true, markup);
+    }).then(() => log("background_report_sent", { chars: body.length }), (e) => log("background_report_failed", { error: String(e).slice(0, 160) }));
+  });
   // Telegram delivers an album (several photos sent at once) as one message per photo, all with the same
   // media_group_id. They are held ALBUM_WAIT_MS after the last one arrives, then handed over as ONE message that
   // carries every file (content.more), so the DA reads all of them before it answers.

@@ -87,7 +87,8 @@ async function answer(given: string): Promise<void> {
       emit({ type: "system", subtype: "task_updated", task_id: taskId, patch: { status: "completed" } });
       emit({ type: "system", subtype: "task_notification", task_id: taskId, status: "completed" });
       emit({ type: "system", subtype: "background_tasks_changed" });
-      void enqueue(() => turn(`background done: ${taskId}`));
+      // Streamed slowly, so a test can write a text while this turn of the CLI's own is still running.
+      void enqueue(() => turn(`background done: ${taskId}`, Number(process.env.FAKE_CLAUDE_BG_WORD_MS ?? 0)));
     }, Number(bg[1]));
     return;
   }

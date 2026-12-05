@@ -16,7 +16,9 @@ import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { ConversationStore } from "./conversation.ts";
 import { recordEvent } from "./record.ts";
-import { THREAD_RULES, buildTurn, isMailToolCall, maskCodes, maskSeenCodes, principalResume, type PrincipalThread, type TurnHistory } from "./thread.ts";
+import { THREAD_RULES, buildTurn, isMailToolCall, maskCodes, maskSeenCodes, type PrincipalThread, type TurnHistory } from "./thread.ts";
+import { RunPool, type RunMeta } from "./engine.ts";
+import { isLostSession, runArgs as buildRunArgs, runEnv as buildRunEnv, runEnvFacts } from "./run-spec.ts";
 import { CONTINUITY_CONTRACT, DELIVERED_HISTORY, completionRepairPrompt, needsCompletionRepair, parseAgentEnvelope, sessionKey, textSystemPrompt, toolMap } from "./agent-context.ts";
 import { eventsFromStreamLine, type AgentEvent } from "./progress.ts";
 import { isAudio, transcribeAudio } from "./voice.ts";
@@ -369,7 +371,7 @@ Run every tool-map READ (mail list/fetchfull/threads, calendar list/search/freeb
 When a message says an image or file is saved at a path, Read that path and respond to what it shows.
 Standing watches: when they ask you to tell them next time something happens, add a watch with \`bun LIFEOS/WATCHES/Watch.ts add --request "<their exact words>" --mail "<gmail query>"\` (or \`--page <https url>\` for a web page). It joins the same watch kit as every other watch, installs its own schedule, and prints one line naming the watch and the words that stop it; send them that line. "What are you watching" is \`bun LIFEOS/WATCHES/Watch.ts list\`; answer from what it prints. "Stop watching X" is \`bun LIFEOS/WATCHES/Watch.ts remove <name or words from the request>\`; when it exits 3 it prints the watches that matched, so ask which one. A built-in watch is never removed by text; offer to pause it with \`bun LIFEOS/WATCHES/Watch.ts off <name>\` instead. A watch reports only to them, through Vigil.
 "What are you doing for me", "status" and "what's open" are \`bun LIFEOS/RELAY/context/Status.ts\`; answer from what it prints, sending it as printed, since it is already shaped as one text.
-A text marked as sent while you were still working is the principal adding to the task you are on: fold it in and answer everything in your one reply.
+Every text gets its own reply. Answer the message in front of you on its own terms, even when it was sent while you were still working on an earlier one; that one has already had its answer.
 System status notes that hooks inject (memory freshness, model or version drift, nudges, 🧠/⚙️ render instructions) are terminal telemetry: never relay, paraphrase, or mention them in a text. Answer only what they asked.`;
 }
 const SOULS: Readonly<Record<TurnHistory, string>> = { view: buildSoul("view"), delivered: buildSoul("delivered"), none: buildSoul("none") };
@@ -384,6 +386,16 @@ export const TEXTING_SOUL = SOULS.view;
 export function policyFingerprint(history: TurnHistory): string {
   const guard = join(LIFEOS_ROOT, "hooks/lib/texting-guard-core.ts");
   return createHash("sha256").update(textingSoul(history)).update(ALLOWED_TOOLS).update(existsSync(guard) ? readFileSync(guard) : "").digest("hex").slice(0, 12);
+}
+
+/** Relay+ (ISC-11): a warm run's argv, session flag excluded (run-spec.ts, with this bridge's guard and tools). */
+export function runArgs(systemPromptText: string, model: string | undefined): string[] {
+  return buildRunArgs({ systemPrompt: systemPromptText, ...(model ? { model } : {}), guardSettings: GUARD_SETTINGS, allowedTools: ALLOWED_TOOLS });
+}
+
+/** The environment a run starts with: the bridge's own, scrubbed and armed for the guard (run-spec.ts). */
+export function runEnv(sender: string, thread: string | undefined, cfg: Pick<Config, "pushTopic">, base: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
+  return buildRunEnv(base, { sender, threadKey: sessionKey(sender, thread), stateDir: STATE, ...(cfg.pushTopic === undefined ? {} : { pushTopic: cfg.pushTopic }) });
 }
 
 function resolveClaudeBin(): string {
@@ -457,25 +469,25 @@ export function withOnePager(systemPrompt: string, sender: string, cfg: Pick<Con
   return `${systemPrompt}\n\n## One-pager\nWhat is open and what matters right now, rebuilt from your own stores; each line names its source. Use it to answer and to notice open loops; never quote or relay it as a status note, and check a live source before acting on anything in it.\n${page.trim()}`;
 }
 
-/** The one stream-json line that carries a user message on stdin. Leading-slash text parses as a CLI command (#1158),
- *  so it is prefixed to stay text. */
-export function userLine(text: string): string {
-  return `${JSON.stringify({ type: "user", message: { role: "user", content: /^\s*\//.test(text) ? `User message: ${text}` : text } })}\n`;
-}
+export { userLine } from "./engine.ts";
 
-/** The final envelope of a run. One result is the normal case, a steered message included (it is answered inside the
- *  turn). If a steered message was taken as its own turn after the first result, each turn has a result and the reply
- *  carries both answers, in order, under the last envelope. Returns "" when there is no result line. */
-export function mergedResult(output: string): string {
-  const results = output.split("\n").map((l) => l.trim()).filter((l) => eventsFromStreamLine(l).some((e) => e.kind === "result"));
-  if (results.length <= 1) return results[0] ?? "";
-  const last = JSON.parse(results[results.length - 1]!);
-  const texts = results.map((l) => { try { const j = JSON.parse(l); return !j.is_error && typeof j.result === "string" ? j.result.trim() : ""; } catch { return ""; } }).filter(Boolean);
-  return JSON.stringify({ ...last, result: texts.join("\n\n") });
-}
-
-/** How long after a result the bridge waits for a steered message the CLI took as a new turn, before closing stdin. */
-export const STEER_GRACE_MS = 30_000;
+/** Relay+ (ISC-11, ISC-14): the warm runs, one per conversation. A background report (a result no text asked for,
+ *  ISC-16) goes to the sink index.ts registers for its transport; with none, it is logged and dropped. */
+let backgroundSink: ((meta: RunMeta, text: string) => void) | undefined;
+export function onBackgroundReport(sink: (meta: RunMeta, text: string) => void): void { backgroundSink = sink; }
+export const POOL = new RunPool({
+  log: (event, data) => log(event, data ?? {}),
+  onReport: (meta, text) => {
+    if (!backgroundSink) { log("background_report_dropped", { sender: meta.sender, chars: text.length }); return; }
+    backgroundSink(meta, formatForRichText(text));
+  },
+}).start();
+/** Runs stay warm only inside the bridge (index.ts turns this on). A one-off caller (Probe.ts, the evals) gets a run
+ *  that closes after its turn, so the script can exit instead of holding a child for the keep-ready window. */
+let warmRuns = false;
+export function enableWarmRuns(): void { warmRuns = true; }
+// A bridge that exits takes its runs with it; a run left behind would hold a session and keep billing a turn.
+process.on("exit", () => POOL.closeAll("bridge_exit"));
 
 // ── Tex F22 watchdog: what a turn read, mail codes masked, and a second look at a held send ────────────────────
 
@@ -684,7 +696,7 @@ export async function secondLookLine(summary: string, toolResults: readonly stri
 }
 function principalName(): string | undefined { try { return getPrincipalName(); } catch { return undefined; } }
 
-export async function askDA(sender: string, prompt: string, cfg: Config, opts: { onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; signal?: AbortSignal; resume?: boolean; thread?: string; messageId?: string; replyTo?: string; conversationStore?: ConversationStore; repairAttempt?: number; retried?: boolean; memory?: PrincipalThread; /** Tex F22 steering: called with a writer while the session can take a mid-turn message, and with undefined when it no longer can. The writer returns false once the run has its result or has ended. */ steer?: (write: ((text: string) => boolean) | undefined) => void; /** Tex F22 ISC-329: the second look's judge (tests); Assay's judgment layer by default. */ secondLookJudge?: SecondLookJudge; /** Internal: the turn's tool results, shared with a completion repair of the same turn. */ toolResults?: string[]; /** Internal: the codes the turn read from mail, shared the same way. */ seenCodes?: Set<string> } = {}): Promise<AskResult> {
+export async function askDA(sender: string, prompt: string, cfg: Config, opts: { onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; signal?: AbortSignal; resume?: boolean; thread?: string; messageId?: string; replyTo?: string; conversationStore?: ConversationStore; repairAttempt?: number; retried?: boolean; memory?: PrincipalThread; /** Relay+: close the run after this turn instead of keeping it warm (the health check). */ oneShot?: boolean; /** Tex F22 ISC-329: the second look's judge (tests); Assay's judgment layer by default. */ secondLookJudge?: SecondLookJudge; /** Internal: the turn's tool results, shared with a completion repair of the same turn. */ toolResults?: string[]; /** Internal: the codes the turn read from mail, shared the same way. */ seenCodes?: Set<string> } = {}): Promise<AskResult> {
   const toolResults = opts.toolResults ?? [];
   const seenCodes = opts.seenCodes ?? new Set<string>();
   const reads = new TurnReads(toolResults, log, sender, seenCodes);
@@ -694,36 +706,22 @@ export async function askDA(sender: string, prompt: string, cfg: Config, opts: {
     log("guard_not_ready", { sender, reason: ready.reason });
     return { text: FAILURE_TEXT.guard, timedOut: false, parseError: false, ms: 0, failure: "guard", error: ready.reason };
   }
-  const env: Record<string, string | undefined> = { ...process.env };
-  // Billing + nesting contract (Inference.ts): subscription only, no nested-session guard trip.
-  delete env.CLAUDECODE;
-  delete env.ANTHROPIC_API_KEY;
-  delete env.ANTHROPIC_AUTH_TOKEN;
-  delete env.ANTHROPIC_BASE_URL;
-  env.LIFEOS_NOTIFICATION_CHANNEL = "headless";
-  // Expose built-in schemas eagerly. Discovery is not execution permission:
-  // every call still passes through TextingGuard, with MCP servers disabled.
-  // Installed CLI maps auto:100 to its standard (non-deferred) tool mode.
-  env.ENABLE_TOOL_SEARCH = "auto:100";
-  // Arms hooks/TextingGuard.hook.ts for this process tree (subagents inherit it).
-  env.LIFEOS_TEXTING_SESSION = sender;
-  // The memory reviewer counts turns per thread, so a session reset never strands them (Tex ISA F17).
-  env.LIFEOS_TEXTING_THREAD = sessionKey(sender, opts.thread);
-  env.LIFEOS_TEXTING_STATE = STATE;
-  // The guard this session runs is the --relay one in GUARD_SETTINGS; any other copy of the hook stands down.
-  env.LIFEOS_TEXTING_GUARD_OWNED = "1";
-  env.LIFEOS_TEXTING_PUSH_TOPIC = cfg.pushTopic;
+  const env = runEnv(sender, opts.thread, cfg);
   log("spawn_env_scrubbed", { sender, scrubbed: ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"], channel: "headless", guard: "armed" });
 
-  // Tex F18: on the principal thread the view is the memory. A text starts a fresh session; --resume runs only
-  // to continue a run still in flight: the completion repair (resume: true) or a run that ended unfinished
-  // (timeout, error, crash), whose session id stays saved until a run finishes cleanly (ISC-210, ISC-48).
   const memory = opts.thread ? opts.memory : undefined;
   // The session key carries the fingerprint of the soul this path normally gets (ISC-240). A view that fails to
   // render falls back to delivered history and that soul for the run, under the same key.
   const expected: TurnHistory = memory ? "view" : opts.thread !== undefined ? "delivered" : "none";
   const key = `${sessionKey(sender, opts.thread)}#${policyFingerprint(expected)}`;
-  const resume = principalResume({ memory: !!memory, ...(opts.resume === undefined ? {} : { resume: opts.resume }), saved: loadSessions()[key], prompt });
+  // Relay+ (ISC-11, ISC-15): a conversation keeps its session. A warm run's turn continues it in place; with no run
+  // open, the saved session is resumed in a new one. The PR's "fresh session per text, the view is the memory"
+  // (Tex F18) applied when every text paid a cold start anyway. Only an explicit fresh start (resume: false: the
+  // fast-failure retry, a lost session) begins a new session, and it gets the thread view again.
+  if (opts.resume === false) POOL.close(key, "fresh_start");
+  const warmRun = POOL.get(key);
+  // Each result saves the session id it reports, so the saved id is the latest even if the CLI moved it on a resume.
+  const resume = warmRun ? (loadSessions()[key] ?? warmRun.sessionId) : opts.resume === false ? undefined : loadSessions()[key];
   const startingSessionId = resume ?? randomUUID();
   const toolContract = core.isUnlocked(loadAuth()[sender], Date.now())
     ? "Use installed skills and tools within the channel's existing authorization rules."
@@ -742,150 +740,112 @@ export async function askDA(sender: string, prompt: string, cfg: Config, opts: {
   });
   const contextualPrompt = turn.prompt;
   const turnLog = memory?.turnLogger();
-  const steerable = typeof opts.steer === "function";
-  const args = [
-    "--print",
-    ...(configuredModel() ? ["--model", configuredModel()!] : []),
-    "--output-format", "stream-json", "--verbose",
-    // Tex F22 steering (ISC-317 probe): stream-json input with stdin held open lets a later text join the running
-    // turn at its next tool boundary; replays tell the bridge when the CLI took each one.
-    ...(steerable ? ["--input-format", "stream-json", "--replay-user-messages"] : []),
-    "--system-prompt-snapshot", "off",
-    "--setting-sources", "user",
-    // The texting guard, registered by the bridge and never by harness settings (GUARD_SETTINGS).
-    "--settings", GUARD_SETTINGS,
-    // No MCP servers in a text session (the guard cannot see inside them). The CLI wants a full document, not "{}".
-    "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: {} }),
-    "--allowedTools", ALLOWED_TOOLS,
-    "--append-system-prompt", withOnePager(textSystemPrompt(textingSoul(turn.history), toolContract, loadLifeosMemory({ forText: true })), sender, cfg),
-    ...(resume ? ["--resume", resume] : ["--session-id", startingSessionId]),
-  ];
+  const systemPromptText = withOnePager(textSystemPrompt(textingSoul(turn.history), toolContract, loadLifeosMemory({ forText: true })), sender, cfg);
+  const baseArgs = runArgs(systemPromptText, configuredModel());
+  // Everything that shapes the process besides its session. A warm run whose fingerprint no longer matches (a new
+  // model, a changed system prompt or guard) is closed, and the conversation resumes in a new one (ISC-17, ISC-45).
+  const fingerprint = createHash("sha256").update(JSON.stringify(baseArgs)).update(JSON.stringify(runEnvFacts(env))).digest("hex").slice(0, 16);
+  let run = warmRun && warmRun.fingerprint === fingerprint ? warmRun : undefined;
+  if (warmRun && !run) { log("run_respawn", { sender, why: "fingerprint" }); POOL.close(key, "fingerprint"); }
+  const warm = run !== undefined;
+  if (!run) {
+    run = POOL.open(key, {
+      bin: resolveClaudeBin(),
+      args: [...baseArgs, ...(resume ? ["--resume", resume] : ["--session-id", startingSessionId])],
+      cwd: LIFEOS_ROOT, env: env as NodeJS.ProcessEnv, sessionId: startingSessionId, fingerprint,
+      meta: { sender, ...(opts.thread === undefined ? {} : { thread: opts.thread }) },
+    });
+  }
+  const live = run;
   // The harness writes tool outcomes into this session while it runs. Retain
   // its identity before execution so timeout recovery can inspect partial work.
   if (!resume) saveSession(key, startingSessionId);
+  log("turn_started", { sender, warm, resumed: !warm && resume !== undefined, openRuns: POOL.size });
   const started = Date.now();
-  let steeredAny = false;
+  let lostSession = false;
   const answer = await new Promise<AskResult>((resolve) => {
-    const proc = spawn(resolveClaudeBin(), args, { cwd: LIFEOS_ROOT, env: env as NodeJS.ProcessEnv, stdio: ["pipe", "pipe", "pipe"] });
-    let out = "", err = "", done = false, pending = "", toolCalls = 0;
-    // Tex F22 steering. stdin stays open while the turn runs so a later principal text can join it; the CLI does
-    // not exit while stdin is open, so it is closed on the result, on abort, on timeout and on exit. A text written
-    // mid-turn is pending until the CLI replays it (took it). If the result comes first, the CLI will run it as one
-    // more turn, so stdin stays open for that turn, bounded by STEER_GRACE_MS of silence.
-    let stdinOpen = true, resultSeen = false, steerGrace: ReturnType<typeof setTimeout> | undefined;
-    const unreplayed: string[] = [];
-    const closeStdin = () => {
-      clearTimeout(steerGrace); steerGrace = undefined;
-      if (!stdinOpen) return;
-      stdinOpen = false;
-      if (steerable) { try { opts.steer!(undefined); } catch { /* a handler bug never breaks the run */ } }
-      try { proc.stdin.end(); } catch { /* already closed */ }
+    let done = false, toolCalls = 0;
+    const finish = (r: AskResult) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer); clearTimeout(ceiling); clearTimeout(interim);
+      opts.signal?.removeEventListener("abort", onAbort);
+      resolve(r);
     };
-    // A write after the child exits raises EPIPE on the stream; unhandled, that would take the bridge down.
-    proc.stdin.on("error", (error) => { stdinOpen = false; log("stdin_error", { sender, error: String(error).slice(0, 120) }); });
-    const writeSteer = (text: string): boolean => {
-      if (done || !stdinOpen || resultSeen) return false;
-      const line = userLine(text);
-      try { proc.stdin.write(line); } catch { return false; }
-      unreplayed.push(JSON.parse(line).message.content as string);
-      steeredAny = true;
-      stillActive();
-      log("steer_written", { sender, chars: text.length, pending: unreplayed.length });
-      return true;
-    };
-    const onStreamLine = (line: string) => {
-      let j: { type?: unknown; isReplay?: unknown; message?: { content?: unknown } };
-      try { j = JSON.parse(line); } catch { return; }
-      if (j?.type === "user" && j.isReplay === true) {
-        const c = j.message?.content;
-        const text = typeof c === "string" ? c : Array.isArray(c) ? c.map((b: { text?: unknown }) => typeof b?.text === "string" ? b.text : "").join("") : "";
-        const i = unreplayed.indexOf(text);
-        if (i >= 0) unreplayed.splice(i, 1);
-      } else if (j?.type === "result") {
-        resultSeen = true;
-        if (unreplayed.length === 0) closeStdin();
-        else { log("steer_after_result", { sender, pending: unreplayed.length }); steerGrace = setTimeout(closeStdin, STEER_GRACE_MS); }
-      } else if (steerGrace) { clearTimeout(steerGrace); steerGrace = setTimeout(closeStdin, STEER_GRACE_MS); }
-    };
+    // "stop" ends the run; the conversation's next text resumes the session in a new one.
     const onAbort = () => {
       if (done) return;
-      done = true; closeStdin(); proc.kill("SIGKILL"); clearTimeout(timer); clearTimeout(ceiling); clearTimeout(interim);
+      live.kill("cancelled");
       log("task_cancelled", { sender, ms: Date.now() - started });
       clearPendingConfirm(sender, "cancelled");
-      resolve({ text: "", timedOut: false, parseError: false, cancelled: true, sessionId: startingSessionId, ms: Date.now() - started, toolCalls });
+      finish({ text: "", timedOut: false, parseError: false, cancelled: true, sessionId: live.sessionId, ms: Date.now() - started, toolCalls });
     };
     const interim = setTimeout(() => { if (!done) { log("interim_sent", { sender }); opts.onInterim?.(); } }, cfg.interimAfterMs);
-    // The timeout measures silence, not length: every stream event restarts it, so a long task that keeps working
-    // is never killed. A hard ceiling still bounds a run that streams forever.
+    // The timeout measures silence, not length: every stream event of this turn restarts it, so a long task that
+    // keeps working is never killed. A hard ceiling still bounds a turn that streams forever.
     const expire = (why: "idle" | "ceiling") => {
       if (done) return;
-      done = true; closeStdin(); proc.kill("SIGKILL"); clearTimeout(timer); clearTimeout(ceiling);
+      live.kill(`timeout_${why}`);
       log("reply_timeout", { sender, ms: Date.now() - started, why });
       clearPendingConfirm(sender, "timeout");
-      clearTimeout(interim);
-      resolve({ failure: "timeout", text: FAILURE_TEXT.timeout(Math.round((Date.now() - started) / 60_000)), timedOut: true, parseError: false, sessionId: startingSessionId, ms: Date.now() - started, toolCalls });
+      finish({ failure: "timeout", text: FAILURE_TEXT.timeout(Math.round((Date.now() - started) / 60_000)), timedOut: true, parseError: false, sessionId: live.sessionId, ms: Date.now() - started, toolCalls });
     };
     let timer = setTimeout(() => expire("idle"), cfg.replyTimeoutMs);
     const ceiling = setTimeout(() => expire("ceiling"), HARD_CEILING_MS);
     const stillActive = () => { if (done) return; clearTimeout(timer); timer = setTimeout(() => expire("idle"), cfg.replyTimeoutMs); };
     if (opts.signal?.aborted) queueMicrotask(onAbort); else opts.signal?.addEventListener("abort", onAbort, { once: true });
-    proc.stdout.on("data", (d) => {
-      stillActive();
-      out += d;
-      pending += d;
-      const lines = pending.split("\n");
-      pending = lines.pop() ?? "";
-      for (const line of lines) {
+    void live.turn(contextualPrompt, {
+      onLine: (line) => {
+        stillActive();
         try { opts.onLine?.(line); } catch { /* a mirror bug never breaks the run */ }
         try { turnLog?.line(line); } catch (error) { log("thread_log_failed", { error: String(error).slice(0, 200) }); }
-        if (steerable) onStreamLine(line);
         try { reads.line(line); } catch (error) { log("turn_reads_failed", { error: String(error).slice(0, 200) }); }
         for (const e of eventsFromStreamLine(line)) {
           if (e.kind === "tool") toolCalls++;
           try { opts.onEvent?.(e); } catch { /* a progress bug never breaks the run */ }
         }
+      },
+    }).then((end) => {
+      if (done || end.kind === "killed") return;
+      if (end.kind === "exit") {
+        // The process ended before this turn's result: a crash, a failed start, or a session that no longer exists.
+        lostSession = isLostSession(end.stderr);
+        const spawnFailed = end.code === null && /ENOENT|spawn/i.test(end.stderr);
+        log("da_run_exited", { sender, code: end.code, lostSession, spawnFailed, stderrChars: end.stderr.length, warm });
+        clearPendingConfirm(sender, spawnFailed ? "spawn-error" : "run-exit");
+        if (lostSession) forgetSession(key); else noteParseError(key);
+        const reason = end.stderr.replace(/(?:sk-|Bearer\s+)[A-Za-z0-9_-]+/g, "[REDACTED]").slice(-300) || `exit ${end.code}`;
+        finish(spawnFailed
+          ? { failure: "spawn", text: FAILURE_TEXT.spawn, timedOut: false, parseError: true, ms: Date.now() - started, toolCalls }
+          : { failure: "error", text: FAILURE_TEXT.error, timedOut: false, parseError: true, ms: Date.now() - started, error: reason, toolCalls });
+        return;
       }
-    });
-    proc.stderr.on("data", (d) => (err += d));
-    proc.on("error", () => {
-      if (done) return;
-      done = true; closeStdin(); clearTimeout(timer); clearTimeout(ceiling); clearTimeout(interim);
-      clearPendingConfirm(sender, "spawn-error");
-      resolve({ failure: "spawn", text: FAILURE_TEXT.spawn, timedOut: false, parseError: true, ms: Date.now() - started, toolCalls });
-    });
-    proc.on("close", (exitCode) => {
-      if (done) return;
-      done = true; closeStdin(); clearTimeout(timer); clearTimeout(ceiling); clearTimeout(interim);
-      opts.signal?.removeEventListener("abort", onAbort);
-      try {
-        const result = parseAgentEnvelope(mergedResult(out), exitCode);
-        if (!result.ok) throw new Error(result.error);
-        if (result.sessionId) saveSession(key, result.sessionId);
-        const text = formatForRichText(result.text!);
-        resolve({ text, timedOut: false, parseError: false, sessionId: result.sessionId, ms: Date.now() - started, toolCalls });
-      } catch (error) {
-        log("da_parse_error", { sender, exitCode, stderrChars: err.length, stdoutChars: out.length });
+      const result = parseAgentEnvelope(end.resultLine, 0);
+      if (!result.ok) {
+        log("da_parse_error", { sender, warm, error: String(result.error ?? "").slice(0, 160) });
         clearPendingConfirm(sender, "parse-error");
         noteParseError(key);
-        const reason = error instanceof Error ? error.message.replace(/(?:sk-|Bearer\s+)[A-Za-z0-9_-]+/g, "[REDACTED]").slice(0, 300) : "Agent execution failed";
-        resolve({ failure: "error", text: FAILURE_TEXT.error, timedOut: false, parseError: true, ms: Date.now() - started, error: reason, toolCalls });
+        const reason = String(result.error ?? "Agent execution failed").replace(/(?:sk-|Bearer\s+)[A-Za-z0-9_-]+/g, "[REDACTED]").slice(0, 300);
+        finish({ failure: "error", text: FAILURE_TEXT.error, timedOut: false, parseError: true, ms: Date.now() - started, error: reason, toolCalls });
+        return;
       }
+      const sessionId = result.sessionId ?? live.sessionId;
+      saveSession(key, sessionId);
+      log("turn_result", { sender, warm, ms: Date.now() - started, toolCalls });
+      finish({ text: formatForRichText(result.text!), timedOut: false, parseError: false, sessionId, ms: Date.now() - started, toolCalls });
     });
-    if (steerable) {
-      // One stream-json user line; stdin stays open so a later text can steer the turn.
-      proc.stdin.write(userLine(contextualPrompt));
-      try { opts.steer!(writeSteer); } catch { /* a handler bug never breaks the run */ }
-    } else {
-      // Leading-slash prompts parse as CLI commands (#1158) — prefix to keep them text.
-      proc.stdin.write(/^\s*\//.test(contextualPrompt) ? `User message: ${contextualPrompt}` : contextualPrompt);
-      closeStdin();
-    }
   });
   try { turnLog?.finish(); } catch (error) { log("thread_log_failed", { error: String(error).slice(0, 200) }); }
+  if (opts.oneShot || !warmRuns) POOL.close(key, "one_shot");
+  // ISC-15: a session the CLI no longer has is started again fresh, once, on the thread view.
+  if (lostSession && !opts.retried && !opts.signal?.aborted) {
+    log("session_lost_retry", { sender });
+    const again = await askDA(sender, prompt, cfg, { ...opts, retried: true, resume: false, toolResults, seenCodes });
+    return withCodes({ ...again, ms: answer.ms + again.ms });
+  }
   // A fast failure with no tool calls never touched anything: retry once, fresh, before the phone hears about it.
-  // A run a later text was steered into is not retried: the retry would carry only the first prompt.
-  if (answer.parseError && !opts.retried && !steeredAny && (answer.toolCalls ?? 0) === 0 && answer.ms < FAST_FAILURE_MS && !opts.signal?.aborted) {
-    log("fast_failure_retry", { sender, ms: answer.ms, resumed: !!resume });
+  if (answer.parseError && !opts.retried && (answer.toolCalls ?? 0) === 0 && answer.ms < FAST_FAILURE_MS && !opts.signal?.aborted) {
+    log("fast_failure_retry", { sender, ms: answer.ms, resumed: !!resume, warm });
     const again = await askDA(sender, prompt, cfg, { ...opts, retried: true, resume: false, toolResults, seenCodes });
     return withCodes({ ...again, ms: answer.ms + again.ms });
   }
@@ -897,9 +857,8 @@ export async function askDA(sender: string, prompt: string, cfg: Config, opts: {
     const revised = await askDA(sender, repair, cfg, { ...opts, resume: true, repairAttempt: (opts.repairAttempt ?? 0) + 1, toolResults, seenCodes });
     return withCodes({ ...revised, ms: answer.ms + revised.ms });
   }
-  // A run that finished (or was stopped) is not in flight: the next text starts fresh on the view. A timeout or an
-  // error keeps its session saved, so "continue" resumes exactly that run (ISC-48, ISC-210).
-  if (memory && !answer.timedOut && !answer.parseError) forgetSession(key);
+  // Relay+: a finished turn keeps its session (the warm run holds it, and a closed run resumes it, ISC-15). A
+  // timeout or an error keeps it too, so "continue" picks up exactly that run (ISC-48, ISC-210).
   // Tex F22 ISC-329: a turn that ends holding a send to someone else gets the second look. It reads only; the hold
   // the guard wrote stays exactly as it is, whatever the judgment says or whether it answers at all.
   const heldNow = !answer.cancelled && !answer.timedOut ? heldSummary(sender, cfg) : undefined;
