@@ -696,7 +696,7 @@ export async function secondLookLine(summary: string, toolResults: readonly stri
 }
 function principalName(): string | undefined { try { return getPrincipalName(); } catch { return undefined; } }
 
-export async function askDA(sender: string, prompt: string, cfg: Config, opts: { onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; signal?: AbortSignal; resume?: boolean; thread?: string; messageId?: string; replyTo?: string; conversationStore?: ConversationStore; repairAttempt?: number; retried?: boolean; memory?: PrincipalThread; /** Relay+: close the run after this turn instead of keeping it warm (the health check). */ oneShot?: boolean; /** Tex F22 ISC-329: the second look's judge (tests); Assay's judgment layer by default. */ secondLookJudge?: SecondLookJudge; /** Internal: the turn's tool results, shared with a completion repair of the same turn. */ toolResults?: string[]; /** Internal: the codes the turn read from mail, shared the same way. */ seenCodes?: Set<string> } = {}): Promise<AskResult> {
+export async function askDA(sender: string, prompt: string, cfg: Config, opts: { onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; /** Relay+ (ISC-23): the text of the assistant message being written now, after each delta. */ onPreview?: (text: string) => void; signal?: AbortSignal; resume?: boolean; thread?: string; messageId?: string; replyTo?: string; conversationStore?: ConversationStore; repairAttempt?: number; retried?: boolean; memory?: PrincipalThread; /** Relay+: close the run after this turn instead of keeping it warm (the health check). */ oneShot?: boolean; /** Tex F22 ISC-329: the second look's judge (tests); Assay's judgment layer by default. */ secondLookJudge?: SecondLookJudge; /** Internal: the turn's tool results, shared with a completion repair of the same turn. */ toolResults?: string[]; /** Internal: the codes the turn read from mail, shared the same way. */ seenCodes?: Set<string> } = {}): Promise<AskResult> {
   const toolResults = opts.toolResults ?? [];
   const seenCodes = opts.seenCodes ?? new Set<string>();
   const reads = new TurnReads(toolResults, log, sender, seenCodes);
@@ -794,9 +794,19 @@ export async function askDA(sender: string, prompt: string, cfg: Config, opts: {
     const ceiling = setTimeout(() => expire("ceiling"), HARD_CEILING_MS);
     const stillActive = () => { if (done) return; clearTimeout(timer); timer = setTimeout(() => expire("idle"), cfg.replyTimeoutMs); };
     if (opts.signal?.aborted) queueMicrotask(onAbort); else opts.signal?.addEventListener("abort", onAbort, { once: true });
+    // Relay+ (ISC-23): the reply as it is written. Each assistant message starts afresh, so the "let me check" before
+    // a tool call gives way to the answer after it.
+    let preview = "";
     void live.turn(contextualPrompt, {
       onLine: (line) => {
         stillActive();
+        if (opts.onPreview && line.includes('"stream_event"')) {
+          try {
+            const e = (JSON.parse(line) as { event?: { type?: string; delta?: { type?: string; text?: string } } }).event;
+            if (e?.type === "message_start") preview = "";
+            else if (e?.type === "content_block_delta" && e.delta?.type === "text_delta" && e.delta.text) { preview += e.delta.text; opts.onPreview(preview); }
+          } catch { /* a preview bug never breaks the run */ }
+        }
         try { opts.onLine?.(line); } catch { /* a mirror bug never breaks the run */ }
         try { turnLog?.line(line); } catch (error) { log("thread_log_failed", { error: String(error).slice(0, 200) }); }
         try { reads.line(line); } catch (error) { log("turn_reads_failed", { error: String(error).slice(0, 200) }); }

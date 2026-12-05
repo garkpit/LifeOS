@@ -25,6 +25,7 @@ import { callTranscript, callTurn } from "./call-turns.ts";
 import { countBridges, HEALTH_PROMPT, HEALTH_SENDER, startHealthCheck, writeHealthEvent } from "./health.ts";
 import { synthesizeSpeech } from "./voice.ts";
 import { remoteLinks } from "./remote-links.ts";
+import { ReplyStream, type ReplyStreamLike } from "./stream.ts";
 import { CONVERSATIONS, ConversationStore, recordSend } from "./conversation.ts";
 import { syncContactChannels } from "./contacts-sync.ts";
 import { handleMessage } from "./handler.ts";
@@ -46,7 +47,7 @@ import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, redactSecrets, res
 import { inferenceSummarizer } from "./compactor.ts";
 import { exitWhenOrphaned } from "./orphan.ts";
 import { relaySend } from "./send.ts";
-import { asDirect, mapUpdate, principalOnlyGroup, replyMarkup, TELEGRAM_TOKEN_ENV, TelegramClient, TG_HANDLE, updateSender, type Mapped } from "./telegram.ts";
+import { asDirect, mapUpdate, principalOnlyGroup, replyMarkup, textPieces, TELEGRAM_TOKEN_ENV, TelegramClient, TG_HANDLE, updateSender, type Mapped } from "./telegram.ts";
 
 /** Relay F31: the principal's own number (or, on Telegram, their tg: handle), where a reply from someone {{DA_NAME}} texted is forwarded. */
 function ownNumber(): string | undefined { return cfg.allowFrom.find(n => /^\+\d{8,15}$/.test(n)) ?? (transport === "telegram" ? cfg.allowFrom.find(n => TG_HANDLE.test(n)) : undefined); }
@@ -124,6 +125,8 @@ interface TransportOps {
   hydrate?: (sender: string, thread: string, messageId: string) => Promise<{ replyTo?: string; count: number }>;
   /** Relay F32: a group's active members, read live for every group text so a newly added stranger is seen at once. */
   groupMembers?: () => Promise<string[]>;
+  /** Relay+ (ISC-23): a reply that streams in, where the transport can edit a message it sent (Telegram). */
+  stream?: () => ReplyStreamLike;
 }
 
 // Never await a task here: the loop must keep receiving so a follow-up, a "stop", or a second
@@ -149,6 +152,7 @@ function dispatch(space: MessageSpace, message: IncomingMessage, ops: TransportO
       sweep: () => { principalMemory.sweep(conversations); },
       workflowTapback: (sender, thread, content) => routeWorkflowTapback(sender, thread, content, conversations, { resume: runId => spawnResume(runId, log) }),
       ...(ops.hydrate ? { hydrate: ops.hydrate } : {}),
+      ...(ops.stream ? { stream: ops.stream } : {}),
       send: ops.send,
       remoteLinks,
       typing: ops.typing, log,
@@ -294,6 +298,15 @@ if (transport === "telegram") {
         return tg.sendText(space.chatId, text, rich, markup, quoteId);
       },
       typing: state => tg.typing(space.chatId, state),
+      // Relay+ (ISC-23): the reply streams into one message; the finished reply is written over it (buttons last).
+      stream: () => new ReplyStream({
+        send: async (text) => Number((await tg.sendText(space.chatId, text, true, undefined, quoteId)).id.split(":").pop()),
+        edit: (id, text) => { const [piece] = textPieces(text, true); return tg.editText(space.chatId, id, piece!.text, piece!.entities); },
+        remove: (id) => tg.deleteMessage(space.chatId, id),
+        complete: (id, body) => { const { text, markup } = replyMarkup(body, HELD_ACTION_MARK); return tg.replaceText(space.chatId, id, text, true, markup); },
+        ref: (id) => `${space.chatId}:${id}`,
+        log,
+      }),
       react: async (m, emoji) => {
         if (m.id !== message.id || message.id.startsWith("react:")) throw new Error("react unavailable");
         await tg.react(message.id, emoji);

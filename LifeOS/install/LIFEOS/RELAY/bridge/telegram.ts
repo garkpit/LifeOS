@@ -181,6 +181,18 @@ export function normalizeReaction(emoji: string): string | undefined {
 }
 
 /** Split at paragraph, then line, then word boundaries so no piece passes `max`; each piece keeps its offset. */
+/** A reply cut into Telegram-sized pieces, each with its own bold entities (offsets relative to the piece). */
+export function textPieces(body: string, rich: boolean): { text: string; entities: { type: string; offset: number; length: number }[] }[] {
+  const { value, decorations } = rich ? richText(body) : { value: body, decorations: [] as { range: [number, number] }[] };
+  return splitText(value, MAX_TEXT).map((piece) => {
+    const end = piece.start + piece.text.length;
+    const entities = decorations
+      .filter((d) => d.range[0] >= piece.start && d.range[1] <= end)
+      .map((d) => ({ type: "bold", offset: d.range[0] - piece.start, length: d.range[1] - d.range[0] }));
+    return { text: piece.text, entities };
+  });
+}
+
 export function splitText(text: string, max: number): { text: string; start: number }[] {
   const out: { text: string; start: number }[] = [];
   let start = 0;
@@ -303,20 +315,46 @@ export class TelegramClient {
    * it answers; if that message is gone, it still sends). Returns the last piece's id.
    */
   async sendText(chatId: string, body: string, rich: boolean, replyMarkup?: Record<string, unknown>, replyToMessageId?: number): Promise<{ id: string; timestamp: Date }> {
-    const { value, decorations } = rich ? richText(body) : { value: body, decorations: [] as { range: [number, number] }[] };
-    const pieces = splitText(value, MAX_TEXT);
+    return this.replaceText(chatId, undefined, body, rich, replyMarkup, replyToMessageId);
+  }
+
+  /**
+   * Relay+ (ISC-25): the finished reply over a streamed message. The first piece is written into `messageId` with
+   * editMessageText (or sent, when there is none); further pieces are sent after it. Same splitting, bold and
+   * buttons-on-the-last-piece rules as sendText. Returns the last piece's id.
+   */
+  async replaceText(chatId: string, messageId: number | undefined, body: string, rich: boolean, replyMarkup?: Record<string, unknown>, replyToMessageId?: number): Promise<{ id: string; timestamp: Date }> {
+    const pieces = textPieces(body, rich);
     let last: { message_id: number; date: number } | undefined;
     for (const [i, piece] of pieces.entries()) {
-      const end = piece.start + piece.text.length;
-      const entities = decorations
-        .filter((d) => d.range[0] >= piece.start && d.range[1] <= end)
-        .map((d) => ({ type: "bold", offset: d.range[0] - piece.start, length: d.range[1] - d.range[0] }));
-      const quote = i === 0 && replyToMessageId ? { reply_parameters: { message_id: replyToMessageId, allow_sending_without_reply: true } } : {};
       const markup = i === pieces.length - 1 && replyMarkup ? { reply_markup: replyMarkup } : {};
-      last = await this.call("sendMessage", { chat_id: chatId, text: piece.text, link_preview_options: { is_disabled: true }, ...(entities.length ? { entities } : {}), ...quote, ...markup });
+      if (i === 0 && messageId !== undefined) {
+        await this.editText(chatId, messageId, piece.text, piece.entities, markup.reply_markup);
+        last = { message_id: messageId, date: Math.floor(Date.now() / 1000) };
+        continue;
+      }
+      const quote = i === 0 && replyToMessageId ? { reply_parameters: { message_id: replyToMessageId, allow_sending_without_reply: true } } : {};
+      last = await this.call("sendMessage", { chat_id: chatId, text: piece.text, link_preview_options: { is_disabled: true }, ...(piece.entities.length ? { entities: piece.entities } : {}), ...quote, ...markup });
     }
     if (typeof last?.message_id !== "number") throw new Error("telegram sendMessage returned no message");
     return { id: `${chatId}:${last.message_id}`, timestamp: at(last.date) };
+  }
+
+  /**
+   * Relay+ (ISC-22): rewrite one of the bot's messages, through call() (retries and timeouts as for a send).
+   * "message is not modified" means it already says this (a retried edit that landed the first time): not an error.
+   */
+  async editText(chatId: string, messageId: number, text: string, entities: { type: string; offset: number; length: number }[] = [], replyMarkup?: Record<string, unknown>): Promise<void> {
+    try {
+      await this.call("editMessageText", { chat_id: chatId, message_id: messageId, text, link_preview_options: { is_disabled: true }, ...(entities.length ? { entities } : {}), ...(replyMarkup ? { reply_markup: replyMarkup } : {}) });
+    } catch (error) {
+      if (!/message is not modified/i.test(String((error as Error)?.message ?? error))) throw error;
+    }
+  }
+
+  /** Relay+ (ISC-22): delete one of the bot's messages (a streamed placeholder whose reply had no text). */
+  async deleteMessage(chatId: string, messageId: number): Promise<void> {
+    await this.call("deleteMessage", { chat_id: chatId, message_id: messageId });
   }
 
   /** Send a file as a photo (`sendPhoto`) or a voice note (`sendVoice`). */

@@ -10,6 +10,7 @@ import { classify, followGuardLog, raise, raises, recordEvent } from "./record.t
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { daName, identify, principalName, recordableId, UNKNOWN_ID, UNKNOWN_SENDER, type Person, type Speaker } from "./identity.ts";
 import type { ConversationMessage } from "./conversation.ts";
+import type { ReplyStreamLike } from "./stream.ts";
 
 export interface IncomingMessage {
   id: string;
@@ -27,7 +28,7 @@ export interface HandlerDependencies {
   allowFrom: string[];
   chatFrom?: string[];
   admit: (sender: string, body: string) => { prompt: string } | { reply: string };
-  ask: (sender: string, prompt: string, context: { thread: string; messageId: string; replyTo?: string; onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; signal?: AbortSignal }) => Promise<{ text: string; cancelled?: boolean; failure?: string; error?: string; /** Tex F22 ISC-329: the second-look line for a held send to someone else. */ secondLook?: string; /** Tex F22 ISC-343: codes the turn read from mail; what is logged or recorded of this turn has them masked. */ seenCodes?: readonly string[] }>;
+  ask: (sender: string, prompt: string, context: { thread: string; messageId: string; replyTo?: string; onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; onPreview?: (text: string) => void; signal?: AbortSignal }) => Promise<{ text: string; cancelled?: boolean; failure?: string; error?: string; /** Tex F22 ISC-329: the second-look line for a held send to someone else. */ secondLook?: string; /** Tex F22 ISC-343: codes the turn read from mail; what is logged or recorded of this turn has them masked. */ seenCodes?: readonly string[] }>;
   /** Relay ISA F12: a text that asks for herdr is also mirrored live into a herdr workspace on the Mac. */
   herdr?: { route: (text: string) => { herdr: boolean; prompt: string }; open: (thread: string, prompt: string) => Promise<HerdrRun> };
   /** Visible receipt (👀 reaction + read receipt) the moment a principal text arrives; resolves to an undo. */
@@ -41,6 +42,8 @@ export interface HandlerDependencies {
   chat?: (sender: string, history: string, body: string, who: Speaker) => Promise<{ text: string }>;
   attachment: (sender: string, content: any) => Promise<{ prompt: string; voice?: boolean }>;
   send: (body: string, rich: boolean) => Promise<{ id: string; timestamp?: Date } | undefined>;
+  /** Relay+ (ISC-23): a reply that streams in as it is written, on a transport that can edit messages (Telegram). */
+  stream?: () => ReplyStreamLike;
   /** Rewrites local-only URLs in a text to the principal (remote-links.ts); contacts never get it. */
   remoteLinks?: (text: string) => string;
   typing: (state: "start" | "stop") => Promise<unknown>;
@@ -167,6 +170,19 @@ export function withOutboundRedaction(d: HandlerDependencies): HandlerDependenci
     ...d,
     send: (body, rich) => d.send(stripTerminalCodes(redactSecrets(body)), rich),
     ...(d.sendVoice ? { sendVoice: (text: string) => d.sendVoice!(stripTerminalCodes(redactSecrets(text))) } : {}),
+    // Relay+: a streamed reply is outbound text from its first edit, so every preview, final and note is redacted too.
+    ...(d.stream ? { stream: () => redactedStream(d.stream!()) } : {}),
+  };
+}
+
+function redactedStream(s: ReplyStreamLike): ReplyStreamLike {
+  const clean = (t: string) => stripTerminalCodes(redactSecrets(t));
+  return {
+    preview: (t) => s.preview(clean(t)),
+    started: () => s.started(),
+    get closed() { return s.closed; },
+    finish: (body) => s.finish(clean(body)),
+    fail: (note) => s.fail(clean(note)),
   };
 }
 
@@ -458,6 +474,18 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     const text = principal && d.remoteLinks ? d.remoteLinks(raw) : raw;
     return recordSend(d.store, sender, space.id, maskSeenCodes(text, seenCodes), source, () => d.send(text, rich), message.id);
   };
+  /** Relay+ (ISC-25, ISC-27): the reply, written over the streamed message when there is one. A failed turn keeps
+   *  what was shown and adds the note. If the final edit cannot land, the reply is sent as a new message instead. */
+  const sendReply = (raw: string, live: ReplyStreamLike | undefined, failed: boolean) => {
+    const text = principal && d.remoteLinks ? d.remoteLinks(raw) : raw;
+    return recordSend(d.store, sender, space.id, maskSeenCodes(text, seenCodes), "reply", async () => {
+      if (live?.started()) {
+        const done = await (failed ? live.fail(text) : live.finish(text)).catch((error) => { d.log("stream_final_failed", { error: String(error).slice(0, 160) }); return undefined; });
+        if (done) return done;
+      }
+      return d.send(text, true);
+    }, message.id);
+  };
   if (contact) {
     if (content?.type === "reaction") { d.log("tapback_contact_ignored"); d.store.finishReply(sender, space.id, message.id); return; }
     if (content?.type !== "text" && content?.type !== "markdown") {
@@ -582,17 +610,24 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   const wantsVoice = voiceIn || asksForVoice(content?.type === "text" ? content.text : content?.type === "markdown" ? content.markdown : "");
   if (wantsVoice && d.sendVoice) gate.prompt += `\n${SPOKEN_INSTRUCTION}`;
   if (followUp && content?.type !== "reaction") gate.prompt += FOLLOW_UP_NOTE;
+  // Relay+ (ISC-23): the principal's reply streams in where the transport can edit; local links rewritten as they go.
+  const live = principal ? d.stream?.() : undefined;
   try {
     const r = await d.ask(sender, gate.prompt, {
       thread: space.id, messageId: message.id, replyTo,
       onEvent: (e) => progress.note(e), signal: controller.signal,
       ...(mirror?.ok ? { onLine: (l: string) => mirror!.line(l) } : {}),
+      ...(live ? { onPreview: (t: string) => live.preview(d.remoteLinks ? d.remoteLinks(t) : t) } : {}),
     });
     progress.stop();
     seenCodes = r.seenCodes ?? [];
     if (r.failure) { slot.failure = r.failure; d.log("ask_failed", { failure: r.failure, reason: String(r.error ?? "").slice(0, 160) }); }
     if (r.cancelled) slot.cancelled = true;
-    if (r.cancelled) { d.store.finishReply(sender, space.id, message.id); d.log("task_cancelled_no_reply", { sender }); return; }
+    if (r.cancelled) {
+      // A streamed message never keeps its cursor: "stop" ends it with a note (not recorded as a reply).
+      if (live?.started()) await live.fail("⏹ Stopped.").catch(() => {});
+      d.store.finishReply(sender, space.id, message.id); d.log("task_cancelled_no_reply", { sender }); return;
+    }
     // A stray SPOKEN line never reaches the screen, whether or not a voice note was asked for.
     const split = splitSpoken(r.text);
     const body = mirror ? `${split.text}\n\n${mirror.note}` : split.text;
@@ -603,7 +638,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     const shown = held ? `${body}\n\n${look}${heldActionLine(held)}` : body;
     const spoken = split.spoken;
     d.store.prepareReply(sender, space.id, message.id, shown, maskSeenCodes(shown, seenCodes));
-    await send(shown, true);
+    await sendReply(shown, live, !!r.failure);
     d.store.finishReply(sender, space.id, message.id);
     slot.replied = true;
     d.log("replied", { sender, ring: 0, chars: shown.length, rich: true, progressTexts: progress.count });
@@ -615,6 +650,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     }
   } finally {
     progress.stop(); clearInterval(typingRefresh); mirror?.finish();
+    // Whatever went wrong on the way, a streamed message ends without its cursor.
+    if (live && !live.closed) void live.fail("⚠️ That reply was cut short.").catch(() => {});
     if (tasks.get(key) === slot) tasks.delete(key);
     // Not awaited either: a slow stop would hold the next queued text behind it.
     void d.typing("stop").catch(() => {});
