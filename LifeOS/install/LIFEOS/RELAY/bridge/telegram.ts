@@ -42,6 +42,8 @@ export const MAX_TEXT = 4000;
 export const SEND_TIMEOUT_MS = 15_000;
 export const TRANSPORT_RETRIES = 2;
 export const RETRY_BACKOFF_MS = 1_000;
+/** Relay+: "typing…" is cosmetic, so it gets a short timeout and no retries: a slow Telegram never holds up a reply. */
+export const TYPING_TIMEOUT_MS = 5_000;
 /** A bot token as it appears in an API URL; scrubbed from anything logged. */
 const TOKEN_IN_TEXT = /bot\d+:[\w-]+/g;
 
@@ -220,16 +222,19 @@ export class TelegramClient {
    * TRANSPORT_RETRIES more times. Live on Mmm (2026-12-05) two replies were lost when sendMessage hung for its
    * whole 30 s and was dropped. A retry can repeat a message Telegram did get but never answered for; a duplicate
    * beats a lost reply. getUpdates is not retried here: its loop already backs off and polls again.
+   * Every call opens a fresh connection (keepalive off). On Mmm each stall was a first attempt on a pooled socket
+   * that had gone dead (a 15 s sendChatAction hang, a long poll that sat 26 s with texts waiting), and each fresh
+   * retry answered in about a second. A new TLS connection to api.telegram.org costs about 50 ms there.
    */
-  async call<T = unknown>(method: string, body: Record<string, unknown> = {}, timeoutMs = SEND_TIMEOUT_MS): Promise<T> {
-    const tries = method === "getUpdates" ? 1 : 1 + TRANSPORT_RETRIES;
+  async call<T = unknown>(method: string, body: Record<string, unknown> = {}, timeoutMs = SEND_TIMEOUT_MS, retries = TRANSPORT_RETRIES): Promise<T> {
+    const tries = method === "getUpdates" ? 1 : 1 + retries;
     for (let attempt = 1; ; attempt++) {
       let res: Response;
       try {
         res = await this.fetcher(`${this.base}/${method}`, {
           method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs),
-          // After a transport failure, don't reuse a pooled socket that may be the one that went dead.
-          ...(attempt > 1 ? { keepalive: false } : {}),
+          // Never reuse a pooled socket: an idle one can be dead without either end knowing.
+          keepalive: false,
         });
       } catch (error) {
         if (attempt >= tries) throw error;
@@ -245,7 +250,7 @@ export class TelegramClient {
 
   /** One Bot API call with a file upload (multipart/form-data). */
   async upload<T = unknown>(method: string, form: FormData, timeoutMs = 60_000): Promise<T> {
-    const res = await this.fetcher(`${this.base}/${method}`, { method: "POST", body: form, signal: AbortSignal.timeout(timeoutMs) });
+    const res = await this.fetcher(`${this.base}/${method}`, { method: "POST", body: form, signal: AbortSignal.timeout(timeoutMs), keepalive: false });
     return this.result<T>(method, res);
   }
 
@@ -327,7 +332,7 @@ export class TelegramClient {
   typing(chatId: string, state: "start" | "stop"): Promise<unknown> {
     // Telegram's typing indicator lasts about 5 seconds and has no explicit stop; the handler refreshes it.
     if (state === "stop") return Promise.resolve();
-    return this.call("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => undefined);
+    return this.call("sendChatAction", { chat_id: chatId, action: "typing" }, TYPING_TIMEOUT_MS, 0).catch(() => undefined);
   }
 
   /** React to `<chat id>:<message id>` with one emoji from Telegram's reaction set; throws when it is not in the set. */

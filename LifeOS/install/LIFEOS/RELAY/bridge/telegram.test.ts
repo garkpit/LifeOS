@@ -328,7 +328,7 @@ describe("Relay+ transport retry (lost replies on Mmm, 2026-12-05)", () => {
   test("a send that fails in transport is retried on a fresh connection and delivered", async () => {
     const { tg, seen, logs } = client(1);
     expect(await tg.call<{ message_id: number }>("sendMessage", { chat_id: 1, text: "hi" })).toEqual({ message_id: 7 });
-    expect(seen).toEqual([{ keepalive: undefined }, { keepalive: false }]);
+    expect(seen).toEqual([{ keepalive: false }, { keepalive: false }]);
     expect(logs.map((l) => l.event)).toEqual(["telegram_retry"]);
   });
 
@@ -346,6 +346,13 @@ describe("Relay+ transport retry (lost replies on Mmm, 2026-12-05)", () => {
     const poll = client(5);
     await expect(poll.tg.call("getUpdates", { timeout: 0 })).rejects.toThrow("ECONNRESET");
     expect(poll.seen).toHaveLength(1);
+  });
+
+  test("typing gets one short attempt, never a retry, and never throws", async () => {
+    const { tg, seen, logs } = client(5);
+    await expect(tg.typing("1", "start")).resolves.toBeUndefined();
+    expect(seen).toEqual([{ keepalive: false }]);
+    expect(logs).toHaveLength(0);
   });
 
   test("a Telegram refusal (ok:false) is not retried", async () => {

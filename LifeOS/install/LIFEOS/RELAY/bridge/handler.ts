@@ -561,7 +561,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   }
   d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: historyText, source: "principal", replyTo });
   d.store.prune(sender, space.id);
-  await d.typing("start").catch(() => {});
+  // Relay+: never awaited. On Mmm a hung "typing…" call held a reply back 16 s (2026-12-05 11:14:39).
+  void d.typing("start").catch(() => {});
   // iMessage drops the typing bubble after about a minute, so it is refreshed while the task runs.
   const typingRefresh = setInterval(() => { void d.typing("start").catch(() => {}); }, 50_000);
   const progress = new ProgressReporter({
@@ -615,6 +616,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   } finally {
     progress.stop(); clearInterval(typingRefresh); mirror?.finish();
     if (tasks.get(key) === slot) tasks.delete(key);
-    await d.typing("stop").catch(() => {});
+    // Not awaited either: a slow stop would hold the next queued text behind it.
+    void d.typing("stop").catch(() => {});
   }
 }
