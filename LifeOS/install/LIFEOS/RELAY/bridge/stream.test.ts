@@ -229,3 +229,29 @@ describe("Telegram: edits, deletes and the final reply (ISC-22, ISC-25, ISC-27)"
     expect(fake.deleted).toEqual([fake.sent[0]!.message_id]);
   });
 });
+
+describe("ISC-26: the reply time line is worked out when the first words go out", () => {
+  test("a header function runs once, at the first send, and every later edit and the final reuse its line", async () => {
+    const clock = new Clock();
+    let asked = 0;
+    const calls: Call[] = [];
+    const stream = new ReplyStream({
+      send: async (text) => { calls.push({ kind: "send", at: clock.t, text }); return 50; },
+      edit: async (_id, text) => { calls.push({ kind: "edit", at: clock.t, text }); },
+      remove: async () => {},
+      complete: async (_id, body) => { calls.push({ kind: "complete", at: clock.t, text: body }); return { id: "1:50" }; },
+      now: clock.now, sleep: clock.sleep, setTimer: clock.set, clearTimer: clock.clear,
+      header: () => { asked++; return `[Sat 5 Dec 2026, 11:12:${String(clock.t / 1000).padStart(2, "0")} (UTC+00:00)]`; },
+    });
+    await clock.advance(3000); // thinking: nothing sent, no line worked out yet
+    expect(asked).toBe(0);
+    stream.preview("First words");
+    await clock.advance(0);
+    stream.preview("First words and more");
+    await clock.advance(1000);
+    await Promise.all([stream.finish("First words and more, done."), clock.advance(0)]);
+    expect(asked).toBe(1);
+    expect(calls.map((c) => c.text.split("\n")[0])).toEqual(Array(3).fill("[Sat 5 Dec 2026, 11:12:03 (UTC+00:00)]"));
+    expect(calls[0]!.text).toBe("[Sat 5 Dec 2026, 11:12:03 (UTC+00:00)]\n\nFirst words ▌");
+  });
+});
