@@ -309,3 +309,50 @@ describe("the setup helper", () => {
     expect([...s]).toEqual([[HANDLE, "Alex"]]);
   });
 });
+
+describe("Relay+ transport retry (lost replies on Mmm, 2026-12-05)", () => {
+  const ok = () => new Response(JSON.stringify({ ok: true, result: { message_id: 7 } }), { headers: { "content-type": "application/json" } });
+  const reset = () => Object.assign(new TypeError("ECONNRESET: The socket connection was closed unexpectedly"), { name: "TypeError" });
+  function client(failures: number, failWith: () => Error = reset) {
+    const seen: { keepalive: unknown }[] = [];
+    const logs: { event: string; data?: Record<string, unknown> }[] = [];
+    const fetcher = (async (_url: string, init: RequestInit & { keepalive?: boolean }) => {
+      seen.push({ keepalive: init.keepalive });
+      if (seen.length <= failures) throw failWith();
+      return ok();
+    }) as unknown as typeof fetch;
+    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher, log: (event, data) => logs.push({ event, ...(data ? { data } : {}) }) });
+    return { tg, seen, logs };
+  }
+
+  test("a send that fails in transport is retried on a fresh connection and delivered", async () => {
+    const { tg, seen, logs } = client(1);
+    expect(await tg.call<{ message_id: number }>("sendMessage", { chat_id: 1, text: "hi" })).toEqual({ message_id: 7 });
+    expect(seen).toEqual([{ keepalive: undefined }, { keepalive: false }]);
+    expect(logs.map((l) => l.event)).toEqual(["telegram_retry"]);
+  });
+
+  test("a timeout is retried too, and the log never carries the token", async () => {
+    const { tg, logs } = client(2, () => Object.assign(new Error("timed out calling https://api.telegram.org/bot123456:TEST-made-up-token/sendMessage"), { name: "TimeoutError" }));
+    await tg.call("sendMessage", { chat_id: 1, text: "hi" });
+    expect(logs).toHaveLength(2);
+    expect(JSON.stringify(logs)).not.toContain("TEST-made-up-token");
+  });
+
+  test("after the retries run out the error is thrown; getUpdates is never retried here", async () => {
+    const send = client(5);
+    await expect(send.tg.call("sendMessage", { chat_id: 1, text: "hi" })).rejects.toThrow("ECONNRESET");
+    expect(send.seen).toHaveLength(3);
+    const poll = client(5);
+    await expect(poll.tg.call("getUpdates", { timeout: 0 })).rejects.toThrow("ECONNRESET");
+    expect(poll.seen).toHaveLength(1);
+  });
+
+  test("a Telegram refusal (ok:false) is not retried", async () => {
+    let calls = 0;
+    const fetcher = (async () => { calls++; return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: chat not found" })); }) as unknown as typeof fetch;
+    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher });
+    await expect(tg.call("sendMessage", { chat_id: 1, text: "hi" })).rejects.toThrow("chat not found");
+    expect(calls).toBe(1);
+  });
+});

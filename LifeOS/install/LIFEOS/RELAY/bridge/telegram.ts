@@ -38,6 +38,12 @@ export interface Mapped { space: MessageSpace & { chatId: string }; message: Inc
 export const MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 /** Telegram rejects a text over 4096 characters; 4000 leaves room. */
 export const MAX_TEXT = 4000;
+/** Relay+: a Bot API call (getUpdates aside) gets this long per attempt, and this many retries after a transport failure. */
+export const SEND_TIMEOUT_MS = 15_000;
+export const TRANSPORT_RETRIES = 2;
+export const RETRY_BACKOFF_MS = 1_000;
+/** A bot token as it appears in an API URL; scrubbed from anything logged. */
+const TOKEN_IN_TEXT = /bot\d+:[\w-]+/g;
 
 /** ✅ / ❌ under a held action or a yes/no question. A tap is read as a 👍 / 👎 on that message (mapUpdate). */
 export const CONFIRM_DATA = { yes: "confirm:yes", no: "confirm:no" } as const;
@@ -208,12 +214,33 @@ export class TelegramClient {
     this.log = opts.log ?? (() => {});
   }
 
-  /** One Bot API call with a JSON body; a reply with ok:false throws with Telegram's code and description. */
-  async call<T = unknown>(method: string, body: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<T> {
-    const res = await this.fetcher(`${this.base}/${method}`, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs),
-    });
-    return this.result<T>(method, res);
+  /**
+   * One Bot API call with a JSON body; a reply with ok:false throws with Telegram's code and description.
+   * Relay+: a call that fails in transport (timeout, reset socket) is retried on a fresh connection, up to
+   * TRANSPORT_RETRIES more times. Live on Mmm (2026-12-05) two replies were lost when sendMessage hung for its
+   * whole 30 s and was dropped. A retry can repeat a message Telegram did get but never answered for; a duplicate
+   * beats a lost reply. getUpdates is not retried here: its loop already backs off and polls again.
+   */
+  async call<T = unknown>(method: string, body: Record<string, unknown> = {}, timeoutMs = SEND_TIMEOUT_MS): Promise<T> {
+    const tries = method === "getUpdates" ? 1 : 1 + TRANSPORT_RETRIES;
+    for (let attempt = 1; ; attempt++) {
+      let res: Response;
+      try {
+        res = await this.fetcher(`${this.base}/${method}`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs),
+          // After a transport failure, don't reuse a pooled socket that may be the one that went dead.
+          ...(attempt > 1 ? { keepalive: false } : {}),
+        });
+      } catch (error) {
+        if (attempt >= tries) throw error;
+        // Never log the URL (it holds the token): the method, the error class and a scrubbed message only.
+        const message = String((error as Error)?.message ?? error).replace(TOKEN_IN_TEXT, "bot<token>").slice(0, 80);
+        this.log("telegram_retry", { method, attempt, error: `${error instanceof Error ? error.name : "Error"}: ${message}` });
+        await Bun.sleep(RETRY_BACKOFF_MS * attempt);
+        continue;
+      }
+      return this.result<T>(method, res);
+    }
   }
 
   /** One Bot API call with a file upload (multipart/form-data). */
