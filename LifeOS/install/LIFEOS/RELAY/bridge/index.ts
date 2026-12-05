@@ -16,6 +16,8 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { Spectrum, markdown, text, typing } from "spectrum-ts";
 import { imessage } from "spectrum-ts/providers/imessage";
+import { CHAT_SETTINGS, replyTimeLine, stampInbound, stampOutbound } from "./session.ts";
+import { handleSettingsUpdate, registerCommands } from "./tg-settings.ts";
 import { admit, askDA, confirmIsOpen, enableWarmRuns, forgetSession, heldSummary, ingestAttachment, invariant, loadConfig, loadEnv, log, onBackgroundReport, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
 import { HELD_ACTION_MARK, stripTerminalCodes, type IncomingMessage, type MessageSpace } from "./handler.ts";
 import { auditFact, LinqClient, linqVoiceClient, mapEvent } from "./linq.ts";
@@ -127,6 +129,10 @@ interface TransportOps {
   groupMembers?: () => Promise<string[]>;
   /** Relay+ (ISC-23): a reply that streams in, where the transport can edit a message it sent (Telegram). */
   stream?: () => ReplyStreamLike;
+  /** Relay+ (ISC-37, ISC-30): time line on the prompt, and the phone's voice setting. */
+  stampPrompt?: (prompt: string) => string;
+  voiceMode?: () => "off" | "on" | "once";
+  voiceOnceUsed?: () => void;
 }
 
 // Never await a task here: the loop must keep receiving so a follow-up, a "stop", or a second
@@ -153,6 +159,9 @@ function dispatch(space: MessageSpace, message: IncomingMessage, ops: TransportO
       workflowTapback: (sender, thread, content) => routeWorkflowTapback(sender, thread, content, conversations, { resume: runId => spawnResume(runId, log) }),
       ...(ops.hydrate ? { hydrate: ops.hydrate } : {}),
       ...(ops.stream ? { stream: ops.stream } : {}),
+      ...(ops.stampPrompt ? { stampPrompt: ops.stampPrompt } : {}),
+      ...(ops.voiceMode ? { voiceMode: ops.voiceMode } : {}),
+      ...(ops.voiceOnceUsed ? { voiceOnceUsed: ops.voiceOnceUsed } : {}),
       send: ops.send,
       remoteLinks,
       typing: ops.typing, log,
@@ -245,6 +254,7 @@ if (transport === "telegram") {
   invariant(cfg.allowFrom.some(h => TG_HANDLE.test(h)), "allowFrom must name the principal's Telegram handle, tg:<numeric user id>");
   const tg = new TelegramClient({ token, log });
   await tg.me();
+  await registerCommands({ tg, log });
   log("stream_connected", { transport });
   // Relay+ (ISC-11, ISC-16): runs stay warm between texts, and a background task's report (a result no text asked
   // for) goes to the conversation it belongs to as a new message, through the same redaction and record as a reply.
@@ -255,7 +265,7 @@ if (transport === "telegram") {
     const body = stripTerminalCodes(redactSecrets(raw));
     if (!body.trim()) return;
     void recordSend(conversations, meta.sender, meta.thread, body, "reply", () => {
-      const { text, markup } = replyMarkup(body, HELD_ACTION_MARK);
+      const { text, markup } = replyMarkup(stampOutbound(chatId, body), HELD_ACTION_MARK);
       return tg.sendText(chatId, text, true, markup);
     }).then(() => log("background_report_sent", { chars: body.length }), (e) => log("background_report_failed", { error: String(e).slice(0, 160) }));
   });
@@ -290,16 +300,29 @@ if (transport === "telegram") {
     const inner = contentOf(item)?.type === "reply" ? contentOf(item).content : contentOf(item);
     // A reply to a photo or file quotes it, so the principal sees which one each answer is about.
     const quoteId = inner?.type === "attachment" ? Number(message.id.split(":").pop()) || undefined : undefined;
+    const receivedAt = new Date();
     dispatch(space, message, {
       // A held action, or a yes/no question the DA marked (session.ts), gets ✅ / ❌ buttons; mapUpdate reads a tap
       // as a 👍 / 👎 on that message, so the tapback rules decide it exactly as they decide a reaction.
+      // Relay+ (ISC-38): every text the bridge sends here starts with its time line (menus are sent elsewhere, unstamped).
       send: (body, rich) => {
-        const { text, markup } = replyMarkup(body, HELD_ACTION_MARK);
+        const { text, markup } = replyMarkup(stampOutbound(space.chatId, body), HELD_ACTION_MARK);
         return tg.sendText(space.chatId, text, rich, markup, quoteId);
       },
       typing: state => tg.typing(space.chatId, state),
+      // Relay+ (ISC-37): the assistant gets the text under a line saying when it was sent and the gaps around it.
+      stampPrompt: (prompt) => stampInbound(space.chatId, prompt, message.timestamp, receivedAt),
+      // Relay+ (ISC-30): voice replies from the phone setting; "once" turns itself off after one voice reply.
+      voiceMode: () => CHAT_SETTINGS.read().voice,
+      voiceOnceUsed: () => {
+        const s = CHAT_SETTINGS.read();
+        if (s.voice !== "once") return;
+        CHAT_SETTINGS.write({ ...s, voice: "off" });
+        log("setting_changed", { who: "bridge", setting: "voice", from: "once", to: "off" });
+      },
       // Relay+ (ISC-23): the reply streams into one message; the finished reply is written over it (buttons last).
       stream: () => new ReplyStream({
+        header: () => replyTimeLine(space.chatId),
         send: async (text) => Number((await tg.sendText(space.chatId, text, true, undefined, quoteId)).id.split(":").pop()),
         edit: (id, text) => { const [piece] = textPieces(text, true); return tg.editText(space.chatId, id, piece!.text, piece!.entities); },
         remove: (id) => tg.deleteMessage(space.chatId, id),
@@ -318,13 +341,15 @@ if (transport === "telegram") {
         return undefined;
       },
       sendVoice: async (body) => {
-        const { buffer, mimeType } = await synthesizeSpeech(body);
+        const { buffer, mimeType } = await synthesizeSpeech(body, { engine: CHAT_SETTINGS.read().voiceEngine });
         return tg.sendFile("sendVoice", space.chatId, new Uint8Array(buffer), "voice.mp3", mimeType);
       },
     });
   };
   for await (const update of tg.updates()) {
     try {
+      // Relay+ (ISC-33): /settings, /set, /voice and menu taps are the bridge's own; the assistant never sees them.
+      if (await handleSettingsUpdate(update, { tg, allowFrom: cfg.allowFrom, store: CHAT_SETTINGS, log })) continue;
       const sender = updateSender(update);
       const cq = update.callback_query;
       if (cq?.id) {

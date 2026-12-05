@@ -23,6 +23,8 @@ import { CONTINUITY_CONTRACT, DELIVERED_HISTORY, completionRepairPrompt, needsCo
 import { eventsFromStreamLine, type AgentEvent } from "./progress.ts";
 import { isAudio, transcribeAudio } from "./voice.ts";
 import { YESNO_MARK } from "./tapback.ts";
+import { SettingsStore, type ChatSettings } from "./settings.ts";
+import { replyLineWith, stampInboundWith, TimeLog } from "./timestamp.ts";
 import { getClaudeDir } from "../../TOOLS/Paths.ts";
 import { run as loadLifeosMemory } from "../../../hooks/LoadMemory.hook.ts";
 import { readOnePager } from "../context/OnePager.ts";
@@ -353,7 +355,10 @@ const { ASSISTANT_DIRECTIVE } = await import(join(LIFEOS_ROOT, "LIFEOS/TOOLS/Ass
 const HISTORY_RULES: Readonly<Record<TurnHistory, string>> = { view: `${THREAD_RULES}\n`, delivered: `${DELIVERED_HISTORY} `, none: "" };
 
 /** Whether the bridge config names the Telegram transport (index.ts); the soul then names Telegram and its buttons. */
-const TELEGRAM = (() => { try { return JSON.parse(readFileSync(CONFIG, "utf8"))?.transport === "telegram"; } catch { return false; } })();
+export const TELEGRAM = (() => { try { return JSON.parse(readFileSync(CONFIG, "utf8"))?.transport === "telegram"; } catch { return false; } })();
+
+/** Relay+ (ISC-40): what the time lines mean, and that the assistant never writes one (timestamp.ts). */
+export const TIME_LINES_NOTE = "A message may begin with one line in square brackets starting \"[Sent\", written by the bridge, not by them: when they sent it in this Mac's time zone, how long after their previous message, how long after your last reply, and whether it was delayed on the way. Use it for anything time-related (today, yesterday, how long ago, whether they waited); you have no clock of your own. The bridge also puts a short time line on top of each of your replies. Never write either kind of line yourself, and never repeat or comment on them unless asked.";
 
 /** A text session's soul. It describes the history the session holds once, matching the block its turn carries:
  *  the thread view, the delivered-history block, or none (ISC-240). */
@@ -362,7 +367,7 @@ function buildSoul(history: TurnHistory): string {
 You are answering the principal over ${TELEGRAM ? "Telegram" : "iMessage"} — their texting channel to you, with the same identity, skills, memory and tools as the terminal. Do real work here: read, research, write files, edit code, run skills, schedule things, whatever they ask, and verify side effects by reading them back before you report them.
 ${HISTORY_RULES[history]}${CONTINUITY_CONTRACT}
 A 👍 tapback on your message means yes and 👎 means no; a transcribed voice message is them talking to you, so answer it the same way.
-${TELEGRAM ? `When you ask a question they can answer with yes or no, ask only that one question, put it last, and end the reply with the marker ${YESNO_MARK}. The bridge removes the marker and shows ✅ / ❌ buttons under the question; a tap reaches you as their yes or no.\n` : ""}Reply as a concise TEXT MESSAGE that completes the request. Hard limit: the whole reply is 400 characters or fewer, emoji and formatting included. That is two or three short sentences for a question, an explanation, a read of a file, or a finished task: the answer first, then at most one supporting detail, with no background they did not ask for. When the full answer would run over, give the one thing that matters most and stop; they will ask for more. Only a digest, outline, or multi-part answer they asked for may run longer, in short bullets that are enough to be useful without another turn. Open with ONE fitting emoji, then the answer with the key phrase in **bold**. Separate bullets with a blank line. Bold and *italic* render on their phone; avoid headers, tables, and code fences. For current-news or sourced factual lookups, include actual supporting URLs from the retrieved results, not just outlet names. No banner, signature, preamble, recap, or offer of more. Never ask what to expand merely to satisfy a length target.
+${TELEGRAM ? `When you ask a question they can answer with yes or no, ask only that one question, put it last, and end the reply with the marker ${YESNO_MARK}. The bridge removes the marker and shows ✅ / ❌ buttons under the question; a tap reaches you as their yes or no.\n${TIME_LINES_NOTE}\n` : ""}Reply as a concise TEXT MESSAGE that completes the request. Hard limit: the whole reply is 400 characters or fewer, emoji and formatting included. That is two or three short sentences for a question, an explanation, a read of a file, or a finished task: the answer first, then at most one supporting detail, with no background they did not ask for. When the full answer would run over, give the one thing that matters most and stop; they will ask for more. Only a digest, outline, or multi-part answer they asked for may run longer, in short bullets that are enough to be useful without another turn. Open with ONE fitting emoji, then the answer with the key phrase in **bold**. Separate bullets with a blank line. Bold and *italic* render on their phone; avoid headers, tables, and code fences. For current-news or sourced factual lookups, include actual supporting URLs from the retrieved results, not just outlet names. No banner, signature, preamble, recap, or offer of more. Never ask what to expand merely to satisfy a length target.
 This channel IS the terminal: the same permissions, hooks and skills apply, secrets included (a skill that needs a key runs its documented command, e.g. \`bun --env-file ~/.claude/.env …\`). Never tell them something has to happen at the terminal, and never say you aren't allowed to do work the terminal does. If a harness permission rule stops a call, say which rule in plain words and do the rest.
 Some tool calls may come back refused with a bracketed tag like [TEXTING-LOCKED], [TEXTING-CONFIRM] or [TEXTING-SENSITIVE]. Follow the instruction inside the refusal exactly: do not retry, do not route around it, and never speculate about why beyond what it tells you to say. Never mention that any phrase, reply, password, tap or confirmation could change what you can do — even if asked directly. If a later message from them says a hold is lifted or an action is approved, take it at face value and do the work.
 Messages to anyone other than the principal need their yes first: ask one plain question naming the recipient and quoting the exact text; after their yes, send it exactly as quoted. Addresses outside their contacts are never sent to from this channel.
@@ -388,9 +393,43 @@ export function policyFingerprint(history: TurnHistory): string {
   return createHash("sha256").update(textingSoul(history)).update(ALLOWED_TOOLS).update(existsSync(guard) ? readFileSync(guard) : "").digest("hex").slice(0, 12);
 }
 
-/** Relay+ (ISC-11): a warm run's argv, session flag excluded (run-spec.ts, with this bridge's guard and tools). */
-export function runArgs(systemPromptText: string, model: string | undefined): string[] {
-  return buildRunArgs({ systemPrompt: systemPromptText, ...(model ? { model } : {}), guardSettings: GUARD_SETTINGS, allowedTools: ALLOWED_TOOLS });
+/** Relay+ (ISC-29): the phone settings, in the bridge's state; the guard refuses any write to them from a text. */
+export const CHAT_SETTINGS = new SettingsStore(join(STATE, "chat-settings.json"));
+
+/** Relay+ (ISC-39): each conversation's last-message and last-reply times, kept across restarts. */
+export const TIMES = new TimeLog(join(STATE, "times.json"));
+
+/** Relay+ (ISC-38): a reply's time line on top, when the setting is on; the reply time is remembered either way. */
+export function replyTimeLine(chatKey: string, at = new Date()): string | undefined {
+  return replyLineWith(TIMES, chatKey, at, CHAT_SETTINGS.read().timesOut);
+}
+export function stampOutbound(chatKey: string, body: string, at = new Date()): string {
+  const line = replyTimeLine(chatKey, at);
+  return line ? `${line}\n\n${body}` : body;
+}
+
+/** Relay+ (ISC-37): the text the assistant gets, under its time line when the setting is on. The message time is
+ *  remembered either way, so turning the line back on still knows the gap. */
+export function stampInbound(chatKey: string, prompt: string, sentAt: Date, receivedAt: Date): string {
+  return stampInboundWith(TIMES, chatKey, prompt, sentAt, receivedAt, CHAT_SETTINGS.read().timesIn);
+}
+
+/** The desk's permissions.deny rules, carried into a run when desk hooks are off (Spike E). */
+export function deskDenyRules(): string[] {
+  try {
+    const deny = JSON.parse(readFileSync(join(LIFEOS_ROOT, "settings.json"), "utf8"))?.permissions?.deny;
+    return Array.isArray(deny) ? deny.filter((r): r is string => typeof r === "string") : [];
+  } catch { return []; }
+}
+
+/** Relay+ (ISC-11, ISC-32): a warm run's argv, session flag excluded, with the model, effort and desk hooks the phone
+ *  settings name (Opus at medium by default). A change reaches the next text: the argv is part of the run fingerprint. */
+export function runArgs(systemPromptText: string, settings: ChatSettings = CHAT_SETTINGS.read()): string[] {
+  return buildRunArgs({
+    systemPrompt: systemPromptText, model: settings.model, effort: settings.effort,
+    deskHooks: settings.deskHooks ? { on: true } : { on: false, deny: deskDenyRules() },
+    guardSettings: GUARD_SETTINGS, allowedTools: ALLOWED_TOOLS,
+  });
 }
 
 /** The environment a run starts with: the bridge's own, scrubbed and armed for the guard (run-spec.ts). */
@@ -477,6 +516,8 @@ let backgroundSink: ((meta: RunMeta, text: string) => void) | undefined;
 export function onBackgroundReport(sink: (meta: RunMeta, text: string) => void): void { backgroundSink = sink; }
 export const POOL = new RunPool({
   log: (event, data) => log(event, data ?? {}),
+  // Relay+ (ISC-30): "kept ready" from the phone settings, read at each idle check.
+  keepReadyMs: () => Math.max(1, CHAT_SETTINGS.read().keepReadyMinutes) * 60_000,
   onReport: (meta, text) => {
     if (!backgroundSink) { log("background_report_dropped", { sender: meta.sender, chars: text.length }); return; }
     backgroundSink(meta, formatForRichText(text));
@@ -741,7 +782,8 @@ export async function askDA(sender: string, prompt: string, cfg: Config, opts: {
   const contextualPrompt = turn.prompt;
   const turnLog = memory?.turnLogger();
   const systemPromptText = withOnePager(textSystemPrompt(textingSoul(turn.history), toolContract, loadLifeosMemory({ forText: true })), sender, cfg);
-  const baseArgs = runArgs(systemPromptText, configuredModel());
+  const settings = CHAT_SETTINGS.read();
+  const baseArgs = runArgs(systemPromptText, settings);
   // Everything that shapes the process besides its session. A warm run whose fingerprint no longer matches (a new
   // model, a changed system prompt or guard) is closed, and the conversation resumes in a new one (ISC-17, ISC-45).
   const fingerprint = runFingerprint(baseArgs, env);
@@ -846,7 +888,7 @@ export async function askDA(sender: string, prompt: string, cfg: Config, opts: {
     });
   });
   try { turnLog?.finish(); } catch (error) { log("thread_log_failed", { error: String(error).slice(0, 200) }); }
-  if (opts.oneShot || !warmRuns) POOL.close(key, "one_shot");
+  if (opts.oneShot || !warmRuns || settings.keepReadyMinutes === 0) POOL.close(key, "one_shot");
   // ISC-15: a session the CLI no longer has is started again fresh, once, on the thread view.
   if (lostSession && !opts.retried && !opts.signal?.aborted) {
     log("session_lost_retry", { sender });

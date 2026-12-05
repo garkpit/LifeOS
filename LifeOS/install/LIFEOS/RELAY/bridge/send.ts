@@ -158,7 +158,7 @@ export function configuredTransport(configPath = lifeosPath("USER", "RELAY", "st
  * Telegram transport: send to `tg:<user id>` through the bridge's bot, recorded on that person's direct thread. A bot
  * can write only to someone who has opened a chat with it, so a send to anyone else fails at Telegram.
  */
-export async function telegramTransmit(a: RelayTransmitArgs, deps: { client?: import("./telegram.ts").TelegramClient; store?: import("./conversation.ts").ConversationStore } = {}) {
+export async function telegramTransmit(a: RelayTransmitArgs, deps: { client?: import("./telegram.ts").TelegramClient; store?: import("./conversation.ts").ConversationStore; /** Relay+ (ISC-38): the time line; session.ts stampOutbound by default. */ stamp?: (chatId: string, body: string) => string } = {}) {
   const { TELEGRAM_TOKEN_ENV, TG_HANDLE, TelegramClient, threadIdFor } = await import("./telegram.ts");
   const { ConversationStore, recordSend } = await import("./conversation.ts");
   const { redactSecrets } = await import("./thread.ts");
@@ -172,7 +172,9 @@ export async function telegramTransmit(a: RelayTransmitArgs, deps: { client?: im
   const thread = threadIdFor(chatId, false, a.to);
   const body = a.body ? redactSecrets(a.body) : a.body;
   const store = deps.store ?? new ConversationStore();
-  const textMessage = body ? await recordSend(store, a.to, thread, body, "notification", () => client!.sendText(chatId, body, a.md)) : undefined;
+  // Relay+ (ISC-38): a send from the Mac starts with its time line too; the record keeps the words without it.
+  const stamp = deps.stamp ?? (await import("./session.ts")).stampOutbound;
+  const textMessage = body ? await recordSend(store, a.to, thread, body, "notification", () => client!.sendText(chatId, stamp(chatId, body), a.md)) : undefined;
   const imageMessage = a.imageBuffer ? await recordSend(store, a.to, thread, `[image: ${a.imageName}]`, "notification", () =>
     client!.sendFile("sendPhoto", chatId, new Uint8Array(a.imageBuffer!), a.imageName ?? "image", a.mimeType ?? "application/octet-stream")) : undefined;
   return textMessage && imageMessage ? { textMessageId: textMessage.id ?? null, imageMessageId: imageMessage.id ?? null } : { messageId: (textMessage ?? imageMessage)?.id ?? null };

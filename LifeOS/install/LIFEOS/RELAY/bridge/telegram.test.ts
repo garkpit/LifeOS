@@ -287,11 +287,13 @@ describe("send.ts on the Telegram transport", () => {
       const store = new ConversationStore(root);
       const sent: { chatId: string; body: string }[] = [];
       const client = { sendText: async (chatId: string, body: string) => { sent.push({ chatId, body }); return { id: `${chatId}:5`, timestamp: new Date(0) }; } } as any;
-      const r = await telegramTransmit({ to: HANDLE, body: "build finished", md: false, origin: "test" }, { client, store });
+      // Relay+ (ISC-38): the phone gets the time line on top; the record keeps the words alone.
+      const stamp = (_chat: string, body: string) => `[Thu 3 Dec 2026, 07:41:29 (UTC+00:00)]\n\n${body}`;
+      const r = await telegramTransmit({ to: HANDLE, body: "build finished", md: false, origin: "test" }, { client, store, stamp });
       expect(r).toEqual({ messageId: `${ME}:5` });
-      expect(sent).toEqual([{ chatId: String(ME), body: "build finished" }]);
+      expect(sent).toEqual([{ chatId: String(ME), body: "[Thu 3 Dec 2026, 07:41:29 (UTC+00:00)]\n\nbuild finished" }]);
       expect(store.messages(HANDLE, `Telegram;-;${HANDLE}`).map(m => m.text)).toEqual(["build finished"]);
-      await expect(telegramTransmit({ to: "+15555550100", body: "x", md: false, origin: "test" }, { client, store })).rejects.toThrow("only to tg:");
+      await expect(telegramTransmit({ to: "+15555550100", body: "x", md: false, origin: "test" }, { client, store, stamp })).rejects.toThrow("only to tg:");
       expect(sent.length).toBe(1);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });

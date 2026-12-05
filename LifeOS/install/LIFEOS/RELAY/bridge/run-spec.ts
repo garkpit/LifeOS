@@ -7,6 +7,14 @@ import { createHash } from "node:crypto";
 export interface RunArgsInput {
   systemPrompt: string;
   model?: string;
+  /** Relay+ (ISC-32): passed on every run; the phone setting, Opus at medium by default. */
+  effort?: string;
+  /**
+   * Relay+ (Spike E): with desk hooks off no user settings load (--setting-sources ""), so their hooks do not run;
+   * the desk's permissions.deny rules are carried into the bridge's own --settings so a text loses none of them.
+   * The guard rides in --settings either way.
+   */
+  deskHooks?: { on: true } | { on: false; deny: string[] };
   /** The texting guard's registration (session.ts GUARD_SETTINGS); always passed, never left to harness settings. */
   guardSettings: string;
   allowedTools: string;
@@ -21,17 +29,25 @@ export function runArgs(input: RunArgsInput): string[] {
   return [
     "--print",
     ...(input.model ? ["--model", input.model] : []),
+    ...(input.effort ? ["--effort", input.effort] : []),
     "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
     "--include-partial-messages", "--replay-user-messages",
     "--system-prompt-snapshot", "off",
-    "--setting-sources", "user",
+    "--setting-sources", input.deskHooks?.on === false ? "" : "user",
     // The texting guard, registered by the bridge and never by harness settings.
-    "--settings", input.guardSettings,
+    "--settings", input.deskHooks?.on === false ? withDeny(input.guardSettings, input.deskHooks.deny) : input.guardSettings,
     // No MCP servers in a text session (the guard cannot see inside them). The CLI wants a full document, not "{}".
     "--strict-mcp-config", "--mcp-config", JSON.stringify({ mcpServers: {} }),
     "--allowedTools", input.allowedTools,
     "--append-system-prompt", input.systemPrompt,
   ];
+}
+
+/** The bridge's guard registration with the desk's deny rules added (desk hooks off). */
+export function withDeny(guardSettings: string, deny: string[]): string {
+  if (!deny.length) return guardSettings;
+  const s = JSON.parse(guardSettings) as Record<string, unknown> & { permissions?: { deny?: string[] } };
+  return JSON.stringify({ ...s, permissions: { ...s.permissions, deny: [...new Set([...(s.permissions?.deny ?? []), ...deny])] } });
 }
 
 export interface RunEnvInput { sender: string; threadKey: string; stateDir: string; pushTopic?: string }

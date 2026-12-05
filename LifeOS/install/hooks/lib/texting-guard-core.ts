@@ -763,6 +763,8 @@ export function normalForms(command: string): string[] {
 /** The text channel's own auth surface. Write/Edit and any Bash mention refused; native reads open, like the terminal. */
 const SECRET_PATH_RE = new RegExp([
   String.raw`texting-auth`, String.raw`bridge-config`, String.raw`texting-locked-clis\.json`,
+  // Relay+ (ISC-29): the phone settings change only through the bridge's own menu, never from a text session.
+  String.raw`chat-settings`,
   String.raw`TextingGuard\.hook\.ts`, String.raw`texting-guard-core`, String.raw`Countersign\.ts`,
   String.raw`LIFEOS\/RELAY\/(?!inbox\/)`, String.raw`\/RELAY\/(?:bridge|state|host)\/`,
   // The app launchd starts the bridge under (LIFEOS/RELAY/host): replacing it changes what the text line runs.

@@ -44,6 +44,11 @@ export interface HandlerDependencies {
   send: (body: string, rich: boolean) => Promise<{ id: string; timestamp?: Date } | undefined>;
   /** Relay+ (ISC-23): a reply that streams in as it is written, on a transport that can edit messages (Telegram). */
   stream?: () => ReplyStreamLike;
+  /** Relay+ (ISC-37): puts the time line on the text the assistant gets (Telegram, when the setting is on). */
+  stampPrompt?: (prompt: string) => string;
+  /** Relay+ (ISC-30): the phone's voice setting; "once" is spent by the next voice reply. */
+  voiceMode?: () => "off" | "on" | "once";
+  voiceOnceUsed?: () => void;
   /** Rewrites local-only URLs in a text to the principal (remote-links.ts); contacts never get it. */
   remoteLinks?: (text: string) => string;
   typing: (state: "start" | "stop") => Promise<unknown>;
@@ -607,8 +612,10 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     mirror = await d.herdr!.open(space.id, route.prompt).catch(() => undefined);
     d.log("herdr_mirror", { ok: !!mirror?.ok });
   }
-  const wantsVoice = voiceIn || asksForVoice(content?.type === "text" ? content.text : content?.type === "markdown" ? content.markdown : "");
+  const voiceMode = d.voiceMode?.() ?? "off";
+  const wantsVoice = voiceIn || voiceMode !== "off" || asksForVoice(content?.type === "text" ? content.text : content?.type === "markdown" ? content.markdown : "");
   if (wantsVoice && d.sendVoice) gate.prompt += `\n${SPOKEN_INSTRUCTION}`;
+  if (d.stampPrompt) gate.prompt = d.stampPrompt(gate.prompt);
   if (followUp && content?.type !== "reaction") gate.prompt += FOLLOW_UP_NOTE;
   // Relay+ (ISC-23): the principal's reply streams in where the transport can edit; local links rewritten as they go.
   const live = principal ? d.stream?.() : undefined;
@@ -646,6 +653,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       try {
         await recordSend(d.store, sender, space.id, maskSeenCodes(`[Voice note] ${spoken}`, seenCodes), "reply", () => d.sendVoice!(spoken), message.id);
         d.log("voice_reply_sent", { chars: spoken.length, fullChars: shown.length });
+        if (voiceMode === "once") d.voiceOnceUsed?.();
       } catch { d.log("voice_reply_failed"); }
     }
   } finally {

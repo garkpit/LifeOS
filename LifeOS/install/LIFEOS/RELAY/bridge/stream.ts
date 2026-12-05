@@ -54,7 +54,7 @@ export interface StreamDeps {
   /** Writes the finished reply over the streamed message, sending any further pieces; resolves to the last piece. */
   complete: (messageId: number, body: string) => Promise<{ id: string; timestamp?: Date }>;
   /** A line that sits on top of the message from the first edit on (the reply time line, Phase 3). */
-  header?: string;
+  header?: string | (() => string | undefined);
   everyMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -103,6 +103,13 @@ export class ReplyStream implements ReplyStreamLike {
   get closed(): boolean { return this.done; }
   started(): boolean { return this.messageId !== undefined; }
 
+  /** The header, worked out once, when the first text is about to go out (a reply's time line is when it appeared). */
+  private head: string | undefined | null = null;
+  private header(): string | undefined {
+    if (this.head === null) this.head = typeof this.d.header === "function" ? this.d.header() : this.d.header;
+    return this.head;
+  }
+
   preview(text: string): void {
     if (this.done) return;
     this.raw = text;
@@ -111,7 +118,8 @@ export class ReplyStream implements ReplyStreamLike {
 
   private compose(visible: string, cursor: boolean): string {
     const body = visible.length > PREVIEW_MAX ? `${visible.slice(0, PREVIEW_MAX).replace(/\s+\S*$/, "")} …` : visible;
-    return `${this.d.header ? `${this.d.header}\n` : ""}${body}${cursor ? STREAM_CURSOR : ""}`;
+    const head = this.header();
+    return `${head ? `${head}\n\n` : ""}${body}${cursor ? STREAM_CURSOR : ""}`;
   }
 
   private schedule(): void {
@@ -176,7 +184,8 @@ export class ReplyStream implements ReplyStreamLike {
     if (id === undefined) return undefined;
     // A reply with no text left (an image-only answer): the placeholder goes.
     if (!body.trim()) { await this.final(() => this.d.remove(id)).catch(() => {}); this.d.log?.("stream_placeholder_removed"); return undefined; }
-    const sent = await this.final(() => this.d.complete(id, this.d.header ? `${this.d.header}\n${body}` : body));
+    const head = this.header();
+    const sent = await this.final(() => this.d.complete(id, head ? `${head}\n\n${body}` : body));
     this.d.log?.("stream_finished", { chars: body.length });
     return sent;
   }

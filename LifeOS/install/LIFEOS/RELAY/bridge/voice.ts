@@ -89,8 +89,40 @@ export async function transcribeAudio(path: string, deps: { run?: WhisperRun } =
   }
 }
 
-/** Voice notes speak in the DA's Fish voice (role "main"); the key is FISH_API_KEY. Fish is the only engine (Fish voice ISA phase 2). */
-export async function synthesizeSpeech(text: string, deps: { fetch?: typeof fetch; key?: string } = {}): Promise<{ buffer: Buffer; mimeType: "audio/mpeg" }> {
+/** ElevenLabs' public "Rachel" voice: the DA's main voice when the identity names none of its own. */
+export const ELEVENLABS_FALLBACK_VOICE = "21m00Tcm4TlvDq8ikWAM";
+
+/**
+ * Relay+ (ISC-30): the DA's ElevenLabs voice (identity "main", ELEVENLABS_VOICE_ID to override), as mp3, the same
+ * shape the Fish path returns. The key is ELEVENLABS_API_KEY; it is never logged. Model and settings follow the old
+ * Pulse bridge (eleven_turbo_v2_5).
+ */
+export async function elevenLabsSpeak(text: string, deps: { fetch?: typeof fetch; key?: string; voiceId?: string } = {}): Promise<Uint8Array> {
+  const env = loadEnv();
+  const key = deps.key ?? process.env.ELEVENLABS_API_KEY ?? env.ELEVENLABS_API_KEY;
+  if (!key) throw new Error("ELEVENLABS_API_KEY missing");
+  const { getVoiceId } = await import("../../../hooks/lib/identity.ts");
+  const voice = deps.voiceId ?? process.env.ELEVENLABS_VOICE_ID ?? env.ELEVENLABS_VOICE_ID ?? (getVoiceId() || ELEVENLABS_FALLBACK_VOICE);
+  const res = await (deps.fetch ?? fetch)(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voice)}?output_format=mp3_44100_128`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "xi-api-key": key, accept: "audio/mpeg" },
+    body: JSON.stringify({ text: speakable(text), model_id: "eleven_turbo_v2_5", voice_settings: { stability: 0.5, similarity_boost: 0.75, style: 0, use_speaker_boost: true } }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) throw new Error(`ElevenLabs ${res.status}: ${(await res.text().catch(() => "")).slice(0, 160)}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+/** Voice notes speak in the DA's voice: the PR's Fish path unless the caller names ElevenLabs (Relay+ voice engine
+ *  setting, which Telegram passes). Fish: role "main", FISH_API_KEY. */
+export async function synthesizeSpeech(text: string, deps: { fetch?: typeof fetch; key?: string; engine?: "elevenlabs" | "fish" } = {}): Promise<{ buffer: Buffer; mimeType: "audio/mpeg" }> {
+  if (deps.engine === "elevenlabs") {
+    const raw = await elevenLabsSpeak(text, { ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.key ? { key: deps.key } : {}) });
+    if (raw.length <= 1000) throw new Error("speech synthesis returned too little audio");
+    const { masterVoice } = await import(lifeosTool("VoiceMaster.ts"));
+    const { audio } = await masterVoice(raw);
+    return { buffer: Buffer.from(audio), mimeType: "audio/mpeg" };
+  }
   const { fishSpeak } = await import(lifeosTool("FishTTS.ts"));
   const key = deps.key ?? process.env.FISH_API_KEY ?? loadEnv().FISH_API_KEY;
   if (!key) throw new Error("FISH_API_KEY missing");
