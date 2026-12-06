@@ -49,7 +49,7 @@ import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, redactSecrets, res
 import { inferenceSummarizer } from "./compactor.ts";
 import { exitWhenOrphaned } from "./orphan.ts";
 import { relaySend } from "./send.ts";
-import { asDirect, mapUpdate, principalOnlyGroup, replyMarkup, textPieces, TELEGRAM_TOKEN_ENV, TelegramClient, TG_HANDLE, updateSender, type Mapped } from "./telegram.ts";
+import { asDirect, mapUpdate, principalOnlyGroup, replyMarkup, scopeClaimsToBot, textPieces, TELEGRAM_TOKEN_ENV, TelegramClient, TG_HANDLE, updateSender, type Mapped } from "./telegram.ts";
 
 /** Relay F31: the principal's own number (or, on Telegram, their tg: handle), where a reply from someone {{DA_NAME}} texted is forwarded. */
 function ownNumber(): string | undefined { return cfg.allowFrom.find(n => /^\+\d{8,15}$/.test(n)) ?? (transport === "telegram" ? cfg.allowFrom.find(n => TG_HANDLE.test(n)) : undefined); }
@@ -253,7 +253,8 @@ if (transport === "telegram") {
   invariant(!!token, `${TELEGRAM_TOKEN_ENV} missing from the install .env`);
   invariant(cfg.allowFrom.some(h => TG_HANDLE.test(h)), "allowFrom must name the principal's Telegram handle, tg:<numeric user id>");
   const tg = new TelegramClient({ token, log });
-  await tg.me();
+  const bot = await tg.me();
+  scopeClaimsToBot(conversations, bot.id);
   await registerCommands({ tg, log });
   log("stream_connected", { transport });
   // Relay+ (ISC-11, ISC-16): runs stay warm between texts, and a background task's report (a result no text asked

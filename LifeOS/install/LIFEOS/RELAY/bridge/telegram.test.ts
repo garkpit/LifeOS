@@ -3,7 +3,7 @@
  * Every id, token and name here is made up, and every Bot API call goes to a stub: nothing reaches the network.
  */
 import { describe, expect, test } from "bun:test";
-import { asDirect, CONFIRM_BUTTONS, mapUpdate, normalizeReaction, principalOnlyGroup, replyMarkup, splitText, TelegramClient, TG_SERVICE, updateSender } from "./telegram.ts";
+import { asDirect, CONFIRM_BUTTONS, mapUpdate, normalizeReaction, principalOnlyGroup, replyMarkup, scopeClaimsToBot, splitText, TelegramClient, TG_SERVICE, updateSender } from "./telegram.ts";
 import { HELD_ACTION_MARK, heldActionLine, principalTier, TELEGRAM_SERVICE } from "./handler.ts";
 import { asksQuestion, tapbackIntent, YESNO_MARK } from "./tapback.ts";
 import { principalThreadIds, resolvePrincipalThread } from "./thread.ts";
@@ -363,5 +363,26 @@ describe("Relay+ transport retry (lost replies on a test Mac, 2026-12-05)", () =
     const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher });
     await expect(tg.call("sendMessage", { chat_id: 1, text: "hi" })).rejects.toThrow("chat not found");
     expect(calls).toBe(1);
+  });
+});
+
+describe("Relay+ duplicate check per bot (texts dropped after a bot change, 2026-12-06)", () => {
+  test("the same chat id and message number on a new bot is a new text; on the same bot it is a duplicate", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { ConversationStore } = await import("./conversation.ts");
+    const root = mkdtempSync(join(tmpdir(), "relay-claims-"));
+    try {
+      const oldBot = scopeClaimsToBot(new ConversationStore(root), 111);
+      const newBot = scopeClaimsToBot(new ConversationStore(root), 222);
+      const thread = `${TG_SERVICE};-;${HANDLE}`;
+      expect(oldBot.claim(HANDLE, thread, `${ME}:7`)).toBe(true);
+      expect(oldBot.claim(HANDLE, thread, `${ME}:7`)).toBe(false);
+      expect(newBot.claim(HANDLE, thread, `${ME}:7`)).toBe(true);
+      expect(newBot.claim(HANDLE, thread, `${ME}:7`)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

@@ -27,6 +27,19 @@ export const TELEGRAM_TOKEN_ENV = "LIFEOS_RELAY_TELEGRAM_BOT_TOKEN";
 export const TG_HANDLE = /^tg:\d+$/;
 export const handleFor = (userId: number | string): string => `tg:${userId}`;
 
+/**
+ * Relay+: tie the bridge's duplicate check to this bot. A text's id is `<chat id>:<message number>`, and in a direct
+ * chat the chat id is the person's own id, the same for every bot. Message numbers count per bot, so after the
+ * principal moved to a new bot (a test Mac, 2026-12-06) its numbers matched ones the old bot had already claimed
+ * and those texts were dropped as duplicates. Claims made before this change no longer match anything; Telegram's
+ * update offset already keeps the current bot from sending a text twice.
+ */
+export function scopeClaimsToBot<S extends { claim(sender: string, thread: string, id: string): boolean }>(store: S, botId: number): S {
+  const claim = store.claim.bind(store);
+  store.claim = (sender, thread, id) => claim(sender, thread, `bot${botId}:${id}`);
+  return store;
+}
+
 /** Direct chats keep the `<service>;-;<sender>` shape the thread log is keyed by; groups are `telegram;+;<chat id>`. */
 export function threadIdFor(chatId: number | string, isGroup: boolean, sender: string): string {
   return isGroup ? `telegram;+;${chatId}` : `${TG_SERVICE};-;${sender}`;
