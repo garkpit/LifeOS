@@ -231,10 +231,10 @@ export class TelegramClient {
   /**
    * One Bot API call with a JSON body; a reply with ok:false throws with Telegram's code and description.
    * Relay+: a call that fails in transport (timeout, reset socket) is retried on a fresh connection, up to
-   * TRANSPORT_RETRIES more times. Live on Mmm (2026-12-05) two replies were lost when sendMessage hung for its
+   * TRANSPORT_RETRIES more times. Live on a test Mac (2026-12-05) two replies were lost when sendMessage hung for its
    * whole 30 s and was dropped. A retry can repeat a message Telegram did get but never answered for; a duplicate
    * beats a lost reply. getUpdates is not retried here: its loop already backs off and polls again.
-   * Every call opens a fresh connection (keepalive off). On Mmm each stall was a first attempt on a pooled socket
+   * Every call opens a fresh connection (keepalive off). On that Mac each stall was a first attempt on a pooled socket
    * that had gone dead (a 15 s sendChatAction hang, a long poll that sat 26 s with texts waiting), and each fresh
    * retry answered in about a second. A new TLS connection to api.telegram.org costs about 50 ms there.
    */

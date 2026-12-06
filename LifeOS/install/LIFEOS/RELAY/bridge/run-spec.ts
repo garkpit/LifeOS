@@ -85,7 +85,7 @@ export function runEnvFacts(env: Record<string, string | undefined>): [string, s
  * What an open run was started with that a new text must match, or the run is replaced (ISC-17): model, guard
  * registration, tool list, MCP lockout and the guard's environment. The appended system prompt is left out: it carries
  * the one-pager and memory, which are rebuilt between texts, so hashing it respawned a warm run cold mid-conversation
- * (Mmm, 2026-12-05 08:16). A policy change (soul, tools, guard source) already moves the conversation to a new run key
+ * (a test Mac, 2026-12-05 08:16). A policy change (soul, tools, guard source) already moves the conversation to a new run key
  * (session.ts policyFingerprint); fresh context reaches the next run opened after keep-ready.
  */
 export function runFingerprint(args: string[], env: Record<string, string | undefined>, contextStamp = ""): string {

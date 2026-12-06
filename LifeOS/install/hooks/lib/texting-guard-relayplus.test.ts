@@ -3,9 +3,11 @@
  * principal changes it only through the bridge's /settings menu. Paths and ids here are made up.
  */
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { decide, DEFAULT_CONFIG, type GuardConfig } from "./texting-guard-core.ts";
 
-const STATE = "/Users/someone/.claude/LIFEOS/USER/RELAY/state";
+const STATE = join(tmpdir(), "someone", ".claude", "LIFEOS", "USER", "RELAY", "state");
 const cfg: GuardConfig = { ...DEFAULT_CONFIG, ownChannels: { numbers: ["tg:1002003004"], emails: [], discordUserIds: [] }, stateDir: STATE };
 const unlocked = { unlockedUntil: new Date(Date.now() + 3_600_000).toISOString() };
 const run = (toolName: string, toolInput: Record<string, unknown>, cwd?: string) =>

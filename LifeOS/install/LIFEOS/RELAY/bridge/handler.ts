@@ -594,7 +594,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   }
   d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: historyText, source: "principal", replyTo });
   d.store.prune(sender, space.id);
-  // Relay+: never awaited. On Mmm a hung "typing…" call held a reply back 16 s (2026-12-05 11:14:39).
+  // Relay+: never awaited. On a test Mac a hung "typing…" call held a reply back 16 s (2026-12-05 11:14:39).
   void d.typing("start").catch(() => {});
   // iMessage drops the typing bubble after about a minute, so it is refreshed while the task runs.
   const typingRefresh = setInterval(() => { void d.typing("start").catch(() => {}); }, 50_000);

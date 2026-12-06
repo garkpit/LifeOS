@@ -312,7 +312,7 @@ describe("the setup helper", () => {
   });
 });
 
-describe("Relay+ transport retry (lost replies on Mmm, 2026-12-05)", () => {
+describe("Relay+ transport retry (lost replies on a test Mac, 2026-12-05)", () => {
   const ok = () => new Response(JSON.stringify({ ok: true, result: { message_id: 7 } }), { headers: { "content-type": "application/json" } });
   const reset = () => Object.assign(new TypeError("ECONNRESET: The socket connection was closed unexpectedly"), { name: "TypeError" });
   function client(failures: number, failWith: () => Error = reset) {
