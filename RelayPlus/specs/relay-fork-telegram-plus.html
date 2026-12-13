@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Plan: Relay+ — PR 3160 with the best of the old bridge and Relayer</title>
+<style>
+  :root {
+    --ink: #0f2a44;
+    --ink-soft: #3d5570;
+    --muted: #6b7f94;
+    --paper: #ffffff;
+    --wash: #f4f8fb;
+    --line: #dbe5ee;
+    --accent: #229ED9;
+    --accent-soft: #e3f3fb;
+    --ok: #1f8a5b;
+    --warn: #b7791f;
+    --bad: #c0392b;
+    --radius: 10px;
+    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--wash); color: var(--ink); font: 16px/1.6 var(--font); }
+  main { max-width: 980px; margin: 0 auto; padding: 48px 28px 96px; background: var(--paper); min-height: 100vh; box-shadow: 0 0 0 1px var(--line); }
+  h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 12px; letter-spacing: -0.01em; }
+  h2 { font-size: 1.45rem; margin: 56px 0 14px; padding-bottom: 8px; border-bottom: 2px solid var(--accent-soft); }
+  h3 { font-size: 1.15rem; margin: 32px 0 10px; }
+  h4 { font-size: 1rem; margin: 24px 0 8px; color: var(--ink-soft); }
+  p, li { color: var(--ink); }
+  a { color: var(--accent); }
+  code { font-family: var(--mono); font-size: 0.86em; background: var(--wash); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
+  pre { font-family: var(--mono); font-size: 0.84rem; background: #0f2a44; color: #e8f1f8; border-radius: var(--radius); padding: 16px 18px; overflow-x: auto; line-height: 1.5; }
+  pre code { background: none; border: 0; padding: 0; color: inherit; }
+  figure { margin: 24px auto; text-align: center; }
+  figure img { max-width: 100%; width: 760px; border-radius: var(--radius); border: 1px solid var(--line); }
+  figcaption { font-size: 0.88rem; color: var(--muted); margin-top: 8px; }
+  details.meta { margin: 8px 0 20px; font-size: 0.88rem; color: var(--ink-soft); }
+  details.meta dl { display: grid; grid-template-columns: 130px 1fr; gap: 4px 16px; margin: 10px 0 0; }
+  details.meta dt { font-weight: 600; color: var(--muted); }
+  details.meta dd { margin: 0; word-break: break-word; }
+  summary { cursor: pointer; font-weight: 600; }
+  .callout { background: var(--accent-soft); border-left: 4px solid var(--accent); border-radius: var(--radius); padding: 14px 18px; margin: 20px 0; font-size: 0.93rem; }
+  .callout p { margin: 0; }
+  .files ul { list-style: none; padding: 0; }
+  .files li { padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 0.93rem; }
+  .tag { display: inline-block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; border-radius: 4px; padding: 1px 7px; margin-right: 6px; }
+  .tag.existing { background: var(--wash); color: var(--ink-soft); border: 1px solid var(--line); }
+  .tag.new { background: var(--accent); color: #fff; }
+  .tag.ref { background: #fff7e6; color: var(--warn); border: 1px solid #f3dcae; }
+  .phase { border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 22px 18px; margin: 26px 0; }
+  .phase > h3 { margin-top: 18px; }
+  ul.checklist { list-style: none; padding-left: 0; }
+  ul.checklist li { padding: 7px 0 7px 2px; border-bottom: 1px solid var(--wash); }
+  code.status { font-weight: 700; color: var(--accent); background: var(--accent-soft); border-color: #bfe3f5; margin-right: 6px; }
+  .probe { display: block; font-size: 0.84rem; color: var(--muted); margin-top: 2px; }
+  .probe::before { content: "probe · "; font-weight: 600; color: var(--ink-soft); }
+  .loop { background: #fff7e6; border: 1px solid #f3dcae; border-radius: var(--radius); padding: 10px 14px; font-size: 0.9rem; margin-top: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin: 14px 0; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: var(--wash); color: var(--ink-soft); font-weight: 600; }
+  .qa-answer { margin: 8px 0 14px; padding: 10px 14px; background: var(--wash); border-radius: var(--radius); }
+  #notes details, #amendments details { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; margin: 10px 0; }
+  .pill { display: inline-block; font-size: 0.78rem; border-radius: 999px; padding: 1px 9px; margin: 0 4px 4px 0; background: var(--wash); border: 1px solid var(--line); color: var(--ink-soft); }
+  .pill.old { border-color: #f3dcae; background: #fff7e6; color: var(--warn); }
+  .pill.relayer { border-color: #cfe9da; background: #eefaf3; color: var(--ok); }
+  .pill.pr { border-color: #bfe3f5; background: var(--accent-soft); color: var(--accent); }
+  .pill.fix { border-color: #f1c9c4; background: #fdf0ee; color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+
+  <!-- ===== HEADER + UPDATABLE METADATA ===== -->
+  <header>
+    <h1>Plan: Relay+ — PR 3160 with the best of the old bridge and Relayer</h1>
+    <p style="color:var(--ink-soft);margin:0">A personal fork of LifeOS's built-in texting bridge with the Telegram transport from pull request 3160, extended with streaming, voice, images, rich context and Opus from Jay's old Pulse bridge, and warm runs, time lines and a settings menu from Relayer.</p>
+    <details class="meta">
+      <summary>Metadata</summary>
+      <dl>
+        <dt>created</dt>      <dd>2026-12-05T06:10:00Z</dd>
+        <dt>modified</dt>     <dd>2026-12-05T06:10:00Z, 2026-12-05T06:40:00Z, 2026-12-05T07:05:00Z</dd>
+        <dt>commits</dt>      <dd>none yet (plan only; base: danielmiessler/LifeOS PR 3160 head e849f1c on branch pr/relay-telegram by photomohsen)</dd>
+        <dt>agent name</dt>        <dd>Mai (Claude Opus 5.5, Claude Code on Mmm), Mai (amendment 1, same session), Mai (amendment 2, same session)</dd>
+        <dt>session id</dt>      <dd>1728fda1-a987-40b5-8e0a-b391ac5dd939, 1728fda1-a987-40b5-8e0a-b391ac5dd939 (amendment 1), 1728fda1-a987-40b5-8e0a-b391ac5dd939 (amendment 2)</dd>
+        <dt>back refs</dt>    <dd>github.com/danielmiessler/LifeOS/pull/3160; github.com/garkpit/Relayer (and Relayer-private ISA.md); old bridge ~/.local/share/lifeos-telegram-legacy/claude/LIFEOS/PULSE/modules/telegram.ts (Mmm copy; Yummy holds the newest); live test log ~/pr3160-backup/relay-test.log (5 Dec 2026)</dd>
+        <dt>forward refs</dt> <dd>branch garkpit/LifeOS:relay-plus (to be created); ~/Projects/RelayFork/ops/Deploy.ts (to be created)</dd>
+        <dt>isa</dt>          <dd>relay-fork-telegram-plus.isa.md — system of record for state/criteria/probes (join: data-isc)</dd>
+        <dt>handover</dt>     <dd>relay-fork-telegram-plus.handover.md — session entry point; read first when resuming</dd>
+      </dl>
+    </details>
+  </header>
+
+  <!-- ===== ISA PAIRING NOTICE (generic — identical wording in every paired plan) ===== -->
+  <aside class="callout isa-pairing">
+    <p><strong>⚙️ Algorithm-paired plan.</strong> This document has an ISA sidecar — <code>relay-fork-telegram-plus.isa.md</code> — which is the <strong>system of record</strong> for state, criteria (ISCs), test probes, decisions, changelog, and verification evidence. This HTML owns the narrative, images, and presentation. The two are joined by <code>data-isc</code> IDs; checklist status markers below are <strong>read-only reflections</strong> synced one-way from the ISA at phase exits. To change scope or criteria, edit the ISA first. Building this plan with the PAI Algorithm? <strong>Adopt the sidecar as the run's working ISA</strong> — never create a parallel one. <strong>Resuming in a new session?</strong> Start at the handover sidecar — <code>relay-fork-telegram-plus.handover.md</code> — it gets any human or agent up to speed in one read. No Algorithm installed? Ignore the sidecars; this document stands alone.</p>
+  </aside>
+
+  <figure>
+    <!-- {{IMAGE: Three sources — old bridge, Relayer, PR 3160 — feeding one phone chat}} (pending: image generation failed, OpenAI key deactivated; fill via Image Generation workflow into relay-fork-telegram-plus/hero.png) -->
+    <figcaption>Three bridges, one result: Relay+ keeps PR 3160's safety and transport and adds the best of the other two.</figcaption>
+  </figure>
+
+  <!-- ===== PURPOSE / PROBLEM / SOLUTION ===== -->
+  <section id="purpose">
+    <h2>Purpose</h2>
+    <p>Give Jay one Telegram line to his assistant on every Mac that is as <strong>safe</strong> as PR 3160 (rings, the texting guard, held actions with ✅/❌), as <strong>pleasant</strong> as his old Pulse bridge (replies that stream in, JVOS speech-to-text, spoken replies, pictures, Opus with his LifeOS context, background agents that report back) and as <strong>quick and controllable</strong> as Relayer (warm runs, time lines on every message, a <code>/settings</code> menu on the phone). It lives as a branch, <code>relay-plus</code>, on Jay's fork <code>garkpit/LifeOS</code>, built on top of PR 3160 so it can be rebased as the PR changes.</p>
+  </section>
+
+  <section id="problem">
+    <h2>Problem</h2>
+    <p>Jay has three Telegram bridges and each is best at something different. The <strong>old bridge</strong> (Pulse's Telegram module from LifeOS 7.1.1 plus Jay's changes) feels alive and knows him, but a text can do almost anything and it only exists on LifeOS 7. <strong>Relayer</strong> (garkpit/Relayer, 3 Dec 2026) is fast and phone-configurable but read-only and has no voice or streaming. <strong>PR 3160</strong> is the only one that ships with LifeOS 8 and has a real safety model, but on the 5 Dec live test it answered one process per text (5–7 s each), folded texts that arrived mid-run into one reply (“16 16 27”), streamed nothing, failed every spoken reply, could not send pictures in a reply, ran whatever model the CLI defaults to, could not let background agents report back, and raised a false health alarm.</p>
+    <figure>
+      <!-- {{IMAGE: Three disconnected bridges, each with a different strength}} (pending: image generation failed, OpenAI key deactivated; fill via Image Generation workflow into relay-fork-telegram-plus/problem.png) -->
+      <figcaption>Each bridge has one strength the others lack; none is the one to keep as-is.</figcaption>
+    </figure>
+  </section>
+
+  <section id="solution">
+    <h2>Solution</h2>
+    <p>Keep PR 3160 as the chassis — transport, guard, rings, held actions, thread, conversation store — and change one thing at its heart: replace <em>one <code>claude --print</code> process per text</em> with <em>one long-lived Claude Code process per conversation</em>, fed over <code>--input-format stream-json</code> and read with <code>--include-partial-messages</code>. That single change delivers three of the requirements together: <strong>warm runs</strong> (Relayer's 1–3 s follow-ups), <strong>streaming</strong> (text deltas become live Telegram edits, as in the old bridge) and <strong>background agents</strong> (stdin stays open while tasks run, so their results arrive as new turns, as the old bridge's <code>PromptChannel</code> did). A strict per-conversation queue on that process gives every text its own reply. Around the engine, port the features: a bridge-owned settings store and inline menu, time lines, a rich LifeOS context block, JVOS speech-to-text, an ElevenLabs/Fish voice switch, <code>[[IMG]]</code> pictures, and a model/effort picker that intercepts background-agent launches through a second PreToolUse hook. A deploy tool applies the branch to an installed LifeOS the same reversible way the 5 Dec test did.</p>
+    <figure>
+      <!-- {{IMAGE: One warm process between phone and Mac, replies streaming out, a guard on the pipe}} (pending: image generation failed, OpenAI key deactivated; fill via Image Generation workflow into relay-fork-telegram-plus/solution.png) -->
+      <figcaption>One warm, guarded process per conversation: queue in, stream out.</figcaption>
+    </figure>
+    <table>
+      <tr><th>Requirement</th><th>Taken from</th><th>Lands in</th></tr>
+      <tr><td>Telegram transport, rings, texting guard, ✅/❌ held actions, thread</td><td><span class="pill pr">PR 3160</span></td><td>kept as-is</td></tr>
+      <tr><td>Warm runs (15 min, max 4), per-conversation queue, background agents</td><td><span class="pill relayer">Relayer</span> <span class="pill old">old bridge</span></td><td>Phase 1 — <code>engine.ts</code></td></tr>
+      <tr><td>Streaming replies with cursor</td><td><span class="pill old">old bridge</span></td><td>Phase 2 — <code>stream.ts</code></td></tr>
+      <tr><td><code>/settings</code> menu, time lines in/out, Opus medium default</td><td><span class="pill relayer">Relayer</span></td><td>Phase 3</td></tr>
+      <tr><td>Rich LifeOS context per turn</td><td><span class="pill old">old bridge</span></td><td>Phase 4 — <code>lifeos-context.ts</code></td></tr>
+      <tr><td>Voice in through JVOS STT (on Yummy)</td><td><span class="pill old">old bridge</span></td><td>Phase 5 — <code>voice.ts</code></td></tr>
+      <tr><td>Voice out: ElevenLabs default, Fish (free model only) switchable</td><td><span class="pill old">old bridge</span> <span class="pill pr">PR 3160</span></td><td>Phase 6 — <code>tts.ts</code></td></tr>
+      <tr><td>Pictures out with <code>[[IMG:…]]</code></td><td><span class="pill old">old bridge</span></td><td>Phase 7 — <code>images.ts</code></td></tr>
+      <tr><td>Model/effort menu before a background agent starts</td><td>new</td><td>Phase 8 — <code>RelayAgentPicker.hook.ts</code></td></tr>
+      <tr><td>Folded replies, download stalls, Mac sends missing from thread, health false alarm</td><td><span class="pill fix">5 Dec test</span></td><td>Phases 1, 5, 9</td></tr>
+      <tr><td>Pulse status panel (optional; bridge never depends on Pulse)</td><td>new</td><td>Phase 10</td></tr>
+      <tr><td>Built and tested on Mmm (own bot); Yummy and Tasty only after their LifeOS upgrade and Jay's go; old bridge retired and Relayer archived when Jay says so</td><td>Jay's rules</td><td>Phase 11</td></tr>
+    </table>
+  </section>
+
+  <!-- ===== RELEVANT FILES ===== -->
+  <section id="files" class="files">
+    <h2>Relevant Files</h2>
+    <p style="font-size:0.9rem;color:var(--muted)">Paths in the fork are under <code>LifeOS/install/</code> (installed copies live at <code>~/.claude/…</code> with the same relative path). <span class="tag ref">ref</span> files are read for porting, never edited.</p>
+
+    <h3>Existing Files</h3>
+    <ul>
+      <li><span class="tag existing">existing</span> <code>LIFEOS/RELAY/bridge/session.ts</code> — spawns <code>claude</code> per turn (argv at :746-762, env scrub :697-716, steering writer :786-809); becomes a thin caller of the new engine; <code>configuredModel()</code> replaced by chat settings.</li>
+      <li><span class="tag existing">existing</span> <code>LIFEOS/RELAY/bridge/handler.ts</code> — turn flow, steering (:371-442), queue (:383-388), reply send (:656-675), voice send (:670-675), attachment ingest (:584-599).</li>
+      <li><span class="tag existing">existing</span> <code>LIFEOS/RELAY/bridge/index.ts</code> — poll loop (:300-330), callback taps (:304-314), album merge (:248-262), send wiring (:279-297).</li>
+      <li><span class="tag existing">existing</span> <code>LIFEOS/RELAY/bridge/telegram.ts</code> — <code>TelegramClient</code>: <code>mapUpdate</code> (:63-90, only <code>confirm:yes|no</code> taps today), <code>sendText</code>/<code>splitText</code> (:176-288), <code>download</code> (:315-324); gains <code>editMessageText</code>, <code>deleteMessage</code>, <code>setMyCommands</code>, new callback namespaces.</li>
+      <li><span class="tag existing">existing</span> <code>LIFEOS/RELAY/bridge/voice.ts</code> — <code>transcribeAudio</code> (mlx_whisper today → JVOS), <code>synthesizeSpeech</code> (Fish only today → provider switch), <code>splitSpoken</code>/<code>SPOKEN_INSTRUCTION</code>.</li>
+      <li><span class="tag existing">existing</span> <code>LIFEOS/RELAY/bridge/tapback.ts</code>, <code>thread.ts</code>, <code>conversation.ts</code>, <code>progress.ts</code>, <code>send.ts</code>, <code>orphan.ts</code>, <code>Install.ts</code> — held-action admit path, thread log and <code>sweep()</code>, transport store, progress pings, Mac-side sends, parent-pid exit, launchd install.</li>
+      <li><span class="tag existing">existing</span> <code>hooks/TextingGuard.hook.ts</code>, <code>hooks/lib/texting-guard-core.ts</code> — the guard (exit-code only today; <code>decide()</code> :1974-2039); must lock the new settings file and keep working inside warm runs.</li>
+      <li><span class="tag existing">existing</span> <code>LIFEOS/TOOLS/RelayStatus.ts</code>, <code>LIFEOS/RELAY/bridge/health.ts</code> — <code>countBridges</code> regex (:144-149) behind the false alarm; status JSON for the Pulse panel.</li>
+      <li><span class="tag existing">existing</span> <code>LIFEOS/TOOLS/FishTTS.ts</code>, <code>LIFEOS/TOOLS/models.ts</code> — Fish client; <code>CROSS_VENDOR.fishVoice = "drama-3"</code> (paid) must not be used by the bridge.</li>
+      <li><span class="tag existing">existing</span> <code>LIFEOS/RELAY/context/OnePager.ts</code>, <code>LIFEOS/RELAY/bridge/agent-context.ts</code> — today's context (memory for text + a 4 000-token one-pager built offline).</li>
+      <li><span class="tag ref">ref</span> <code>~/.local/share/lifeos-telegram-legacy/claude/LIFEOS/PULSE/modules/telegram.ts</code> + <code>lib/telegram-conversation.ts</code> — old bridge: streaming (:1663-1679, :1347-1377), JVOS (:105-148, :1806-1960), ElevenLabs (:937-959), voice modes (:291-377), <code>[[IMG]]</code> (:166-192, :1257-1272), context block (:461-595), background agents (<code>PromptChannel</code>, task tracking).</li>
+      <li><span class="tag ref">ref</span> <code>garkpit/Relayer</code>: <code>packages/core/src/assistant.ts</code> (warm runs :99-317), <code>timestamp.ts</code>, <code>chat-settings.ts</code>, <code>relays/TelegramRelay/Tools/Relay.ts</code> (inline keyboard, in-place edit, send retries), <code>Tools/testing/FakeTelegram.ts</code>, <code>fake-claude.ts</code>.</li>
+    </ul>
+
+    <h3>New Files</h3>
+    <ul>
+      <li><span class="tag new">new</span> <code>LIFEOS/RELAY/bridge/engine.ts</code> — <code>ConversationRun</code>: one warm Claude Code process per conversation, queue, keep-ready, resume, live-task tracking.</li>
+      <li><span class="tag new">new</span> <code>LIFEOS/RELAY/bridge/stream.ts</code> — delta → throttled Telegram edits, tag hiding, final chunking.</li>
+      <li><span class="tag new">new</span> <code>LIFEOS/RELAY/bridge/chat-settings.ts</code> — settings schema, defaults, store (<code>USER/RELAY/state/chat-settings.json</code>), menus, <code>/settings</code> <code>/set</code> <code>/voice</code> parsing.</li>
+      <li><span class="tag new">new</span> <code>LIFEOS/RELAY/bridge/timestamp.ts</code> — inbound and outbound time lines (ported from Relayer).</li>
+      <li><span class="tag new">new</span> <code>LIFEOS/RELAY/bridge/lifeos-context.ts</code> — static identity/TELOS/memory block + per-turn relevant memory.</li>
+      <li><span class="tag new">new</span> <code>LIFEOS/RELAY/bridge/tts.ts</code> — <code>speak()</code> provider interface with ElevenLabs and Fish (free model) providers.</li>
+      <li><span class="tag new">new</span> <code>LIFEOS/RELAY/bridge/images.ts</code> — <code>[[IMG:…]]</code> extraction and checked <code>sendPhoto</code>.</li>
+      <li><span class="tag new">new</span> <code>LIFEOS/RELAY/bridge/agent-pick.ts</code> + <code>hooks/RelayAgentPicker.hook.ts</code> — model/effort menu for background agents.</li>
+      <li><span class="tag new">new</span> <code>LIFEOS/RELAY/bridge/testing/FakeTelegram.ts</code>, <code>testing/fake-claude.ts</code> and <code>*.test.ts</code> beside each new module — offline harness ported from Relayer.</li>
+      <li><span class="tag new">new</span> Pulse panel module (exact path chosen in Phase 10 from the v8 Pulse module layout) — read-only bridge status.</li>
+      <li><span class="tag new">new</span> <code>~/Projects/RelayFork/ops/Deploy.ts</code> — reversible apply of <code>relay-plus</code> onto an installed LifeOS, with backups and <code>restore.sh</code>; <code>--check</code> and <code>--reapply</code>.</li>
+      <li><span class="tag new">new</span> <code>~/Projects/RelayFork/specs/spikes/*.md</code> — results of the Phase 0 spikes.</li>
+    </ul>
+  </section>
+
+  <!-- ===== IMPLEMENTATION PHASES ===== -->
+  <section id="phases">
+    <h2>Implementation Phases</h2>
+    <p><strong>IMPORTANT:</strong> Execute every phase and task step by step, in order, top to bottom.</p>
+    <p>Status markers: <code>[]</code> idle · <code>[wip]</code> in progress · <code>[x]</code> complete · <code>[f]</code> failed. All start as <code>[]</code>. Status authority lives in the ISA sidecar; markers here are read-only reflections updated by the Isa Sync subworkflow at phase exits.</p>
+
+    <!-- Phase 0 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 0: Fork, baseline and spikes</h3>
+      <p>Set up the branch and prove the four risky assumptions before building on them. Every spike writes a short result note to <code>specs/spikes/</code>; a failed spike changes the plan (Update Plan) before Phase 1 starts.</p>
+
+      <h4>1. Branch and baseline</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-1"><code class="status">[x]</code> Branch <code>relay-plus</code> exists in <code>garkpit/LifeOS</code>, created from PR 3160's head <code>e849f1c</code>, and is cloned to <code>~/Projects/RelayFork/LifeOS</code>. <span class="probe"><code>git -C ~/Projects/RelayFork/LifeOS merge-base --is-ancestor e849f1c relay-plus</code> exits 0</span></li>
+        <li data-isc="ISC-2"><code class="status">[x]</code> A remote for photomohsen's fork tracks <code>pr/relay-telegram</code>, so a rebase onto a newer PR head is one command. <span class="probe"><code>git -C ~/Projects/RelayFork/LifeOS remote -v</code> lists photomohsen/LifeOS</span></li>
+        <li data-isc="ISC-3"><code class="status">[x]</code> The PR's three test files pass on the untouched branch (68 tests). <span class="probe"><code>bun test</code> on policy.test.ts, telegram.test.ts, texting-guard-telegram.test.ts → 68 pass, 0 fail</span></li>
+        <li data-isc="ISC-96"><code class="status">[x]</code> <code>/RELAY</code> is in Mmm's Syncthing ignore list for the shared USER folder, so the bridge's config, thread, approvals and inbox stay on Mmm. <span class="probe"><code>rg -x '/RELAY' ~/.claude/LIFEOS/USER/.stignore</code> matches</span></li>
+      </ul>
+
+      <h4>2. Spikes</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-4"><code class="status">[x]</code> Spike A: one <code>claude --print --input-format stream-json --output-format stream-json --include-partial-messages --verbose</code> process, with the bridge's <code>GUARD_SETTINGS</code> and empty MCP config, answers three user lines written one after another, giving text deltas and exactly one <code>result</code> per line. <span class="probe">specs/spikes/A-warm-run.md records 3 results and a non-zero delta count</span></li>
+        <li data-isc="ISC-5"><code class="status">[x]</code> Spike B: inside that warm run, a CONFIRM-class tool call in turn 2 is held by the texting guard just as in a fresh run. <span class="probe">texting-auth.json holds a confirmPending after the scripted turn 2</span></li>
+        <li data-isc="ISC-6"><code class="status">[x]</code> Spike C: a turn that launches a background Agent emits task events on stdout and a later <code>result</code> after turn 0 while stdin stays open. <span class="probe">specs/spikes/C-background.md shows a second result line after turn 0</span></li>
+        <li data-isc="ISC-7"><code class="status">[x]</code> Spike D: a PreToolUse hook on <code>Agent</code> that returns <code>permissionDecision: "allow"</code> with <code>updatedInput</code> changes the subagent's model; the note records whether an effort field is honoured too. <span class="probe">the subagent's transcript shows the rewritten model</span></li>
+        <li data-isc="ISC-8"><code class="status">[x]</code> Spike E: a launch mode that skips Jay's desk hooks still runs the texting guard. <span class="probe">no desk banner in output AND a guard deny is logged for a LOCKED path</span></li>
+        <li data-isc="ISC-9"><code class="status">[f]</code> Spike F: Fish's <code>s2.1-pro-free</code> model speaks with the DA's reference voice at no cost. <span class="probe">audio over 1 kB returned and Jay confirms the Fish balance did not change</span></li>
+      </ul>
+
+      <h4>3. Testing Strategy</h4>
+      <p>Port Relayer's stand-in Telegram server and stand-in <code>claude</code> so every later phase is tested offline, with no bot token and no network. Live checks use Mmm's test bot <code>@Jays_Archon_bot</code>; Yummy and Tasty are not touched.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-10"><code class="status">[x]</code> <code>FakeTelegram</code> and <code>fake-claude</code> are ported under <code>bridge/testing/</code> and one round-trip test passes offline. <span class="probe"><code>bun test LIFEOS/RELAY/bridge/testing</code> exits 0 with networking blocked</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass. A failed spike is resolved by an Update Plan amendment, not by skipping it.</div>
+    </div>
+
+    <!-- Phase 1 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 1: Warm conversation engine</h3>
+      <p>Replace one process per text with one warm, guarded process per conversation. This phase fixes folded replies and lays the ground for streaming and background agents.</p>
+      <figure>
+        <!-- {{IMAGE: Messages entering one warm process one at a time, each producing its own reply}} (pending: image generation failed, OpenAI key deactivated; fill via Image Generation workflow into relay-fork-telegram-plus/engine.png) -->
+        <figcaption>One queue, one warm process, one reply per text.</figcaption>
+      </figure>
+
+      <h4>1. Engine</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-11"><code class="status">[x]</code> <code>engine.ts</code> runs one long-lived Claude Code process per conversation with the PR's argv plus stream-json input and partial messages, keeping <code>GUARD_SETTINGS</code>, strict empty MCP config and the env scrub. <span class="probe">unit test: argv has <code>--settings</code> GUARD_SETTINGS and <code>--input-format stream-json</code>; child env has no ANTHROPIC_API_KEY</span></li>
+        <li data-isc="ISC-12"><code class="status">[x]</code> Each conversation has a FIFO queue: a text that arrives mid-turn is written only after the current <code>result</code>, so every text gets exactly one reply of its own. <span class="probe">FakeTelegram burst test: 15 numbered texts in 3 s → 15 replies, each with its own number</span></li>
+        <li data-isc="ISC-13"><code class="status">[x]</code> Steering into a running turn is removed, and the prompt lines that told the model to fold texts together are reworded. <span class="probe"><code>rg -n "fold it in|steered_into_task|STEER_NOTE" LIFEOS/RELAY/bridge</code> finds nothing in live code</span></li>
+        <li data-isc="ISC-14"><code class="status">[x]</code> A run closes after <code>keepready</code> minutes idle (default 15); at most 4 runs stay open, and the least recently used idle run is closed first. <span class="probe">fake-clock unit test: closes at 15 min; a 5th run evicts the oldest idle one</span></li>
+        <li data-isc="ISC-15"><code class="status">[x]</code> A closed conversation resumes with <code>--resume &lt;session id&gt;</code>; “no conversation found” retries once fresh. <span class="probe">fake-claude test: lost session → one fresh retry and the reply is delivered</span></li>
+        <li data-isc="ISC-16"><code class="status">[x]</code> While background tasks are live, the run stays open past <code>keepready</code> up to a 60-minute cap, and each later result is sent as a new message. <span class="probe">fake-claude emits a task start and a later result → a second Telegram message; at the cap the run ends with a “background cap” note</span></li>
+        <li data-isc="ISC-17"><code class="status">[x]</code> A settings change closes only that conversation's run; the thread carries on through resume. <span class="probe">unit test: other conversations' runs stay open; next message uses <code>--resume</code></span></li>
+        <li data-isc="ISC-18"><code class="status">[x]</code> Held actions still work in a warm run: ✅ re-issues exactly the held call once; ❌ declines it. <span class="probe">FakeTelegram + fake-claude confirm test passes for both taps</span></li>
+      </ul>
+
+      <h4>2. Testing Strategy</h4>
+      <p>Unit tests with a fake clock and the stand-in <code>claude</code>; then a live timing run on Mmm. Edge cases: a run that crashes mid-turn (queue must continue with a fresh run), a held action pending while new texts queue, a restart with texts waiting at Telegram.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-19"><code class="status">[x]</code> All bridge tests pass. <span class="probe"><code>bun test LIFEOS/RELAY/bridge</code> exits 0</span></li>
+        <li data-isc="ISC-20"><code class="status">[x]</code> A crash mid-turn does not lose queued texts: the next text starts a fresh run and is answered. <span class="probe">fake-claude kill test: the queued text gets a reply</span></li>
+        <li data-isc="ISC-21"><code class="status">[x]</code> Live on Mmm: over 10 follow-up texts in one warm run, the median reply time is at least 30% below the first (cold) reply's time; the numbers are recorded. <span class="probe">bridge.log received→replied timings, summarised in the ISA Verification section</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 2 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 2: Streaming replies</h3>
+      <p>Show the answer as it is written, as the old bridge did, with the PR's formatting and buttons on the final message.</p>
+
+      <h4>1. Stream renderer</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-22"><code class="status">[x]</code> <code>TelegramClient</code> gains <code>editMessageText</code> and <code>deleteMessage</code>, both with the bridge's send retries and timeouts. <span class="probe">unit tests against FakeTelegram</span></li>
+        <li data-isc="ISC-23"><code class="status">[x]</code> The first text delta sends a message; later deltas edit it no more than once a second with a “ ▌” cursor; a 429 waits its <code>retry_after</code>; a final flush always runs. <span class="probe">fake-clock unit test: ≤1 edit per second, 429 honoured, last edit carries the full text</span></li>
+        <li data-isc="ISC-24"><code class="status">[x]</code> Partial <code>[[IMG:…]]</code>, <code>[[VOICE]]</code> and <code>SPOKEN:</code> text is never shown mid-stream. <span class="probe">unit test feeding a tag split across three deltas</span></li>
+        <li data-isc="ISC-25"><code class="status">[x]</code> The final edit uses the PR's formatting, splits replies over 4 000 characters at word boundaries, and puts held-action buttons on the last piece. <span class="probe">unit tests for formatting, a 9 000-character reply and a held action</span></li>
+        <li data-isc="ISC-26"><code class="status">[x]</code> The reply time line is at the top of the streamed message from the first edit. <span class="probe">unit test: first edit text starts with the time line</span></li>
+      </ul>
+
+      <h4>2. Testing Strategy</h4>
+      <p>Offline renderer tests with a fake clock, then a live look on the phone. Edge cases: an image-only reply (placeholder deleted), a turn that fails mid-stream, a reply that is only a held action.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-27"><code class="status">[x]</code> A turn that fails mid-stream ends with a final edit that has no cursor and a short failure note. <span class="probe">FakeTelegram abort test: last edit has no “ ▌”</span></li>
+        <li data-isc="ISC-28"><code class="status">[x]</code> Live on Mmm: the first visible text appears within 3 s (median) of a warm turn starting. <span class="probe">bridge.log <code>stream_first_edit</code> minus <code>received</code>, 10 texts</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 3 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 3: Settings menu, time lines and the model default</h3>
+      <p>A bridge-owned settings store the assistant cannot edit, Relayer's inline menu, the time lines, and Opus at medium effort by default.</p>
+
+      <h4>1. Settings store</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-29"><code class="status">[x]</code> Settings live in <code>USER/RELAY/state/chat-settings.json</code> (mode 0600), not in <code>bridge-config.json</code>, and the texting guard treats the file as LOCKED. <span class="probe">guard test: a Write or Bash edit of chat-settings.json from a texting session is denied</span></li>
+        <li data-isc="ISC-30"><code class="status">[x]</code> Settings and defaults: model (Opus; Opus/Sonnet/Haiku), effort (medium), agent picker (ask), agent default (Opus high), voice (off/on/once), voice engine (ElevenLabs/Fish), desk hooks (on), keep ready (15 min), time lines in and out (on). <span class="probe">unit test of the schema and defaults</span></li>
+        <li data-isc="ISC-31"><code class="status">[x]</code> Settings that widen what a text can do (tools, approvals, allowFrom, ownChannels, countersign, STT address) are never offered or accepted from the phone. <span class="probe">unit test: <code>/set allowFrom …</code> and <code>/set tools …</code> refused</span></li>
+        <li data-isc="ISC-32"><code class="status">[x]</code> Every run passes <code>--model</code> and <code>--effort</code> from the settings (default Opus at medium). <span class="probe">unit test: default argv contains the Opus model id and <code>--effort medium</code></span></li>
+      </ul>
+
+      <h4>2. Menu</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-33"><code class="status">[x]</code> <code>/settings</code>, <code>/settings &lt;name&gt;</code>, <code>/set &lt;name&gt; &lt;choice&gt;</code> and <code>/voice [on|off|once]</code> are answered by the bridge; the assistant never sees them. <span class="probe">FakeTelegram test: the run receives no line for these commands</span></li>
+        <li data-isc="ISC-34"><code class="status">[x]</code> Telegram shows an overview (one button per setting) and a detail view (choices in rows of three, ✓ on the current one, “‹ All settings”), edited in place on each tap; callback data uses a new <code>s:</code> namespace of at most 64 bytes beside <code>confirm:yes|no</code>. <span class="probe">unit tests for <code>mapUpdate</code>, menu rendering and in-place edit</span></li>
+        <li data-isc="ISC-35"><code class="status">[x]</code> Each change is saved, logged as <code>setting_changed</code> with who and what, and used from the next message. <span class="probe">FakeTelegram test: tap → file updated, log line written, next run uses the new value</span></li>
+        <li data-isc="ISC-36"><code class="status">[x]</code> <code>setMyCommands</code> registers <code>/settings</code> and <code>/voice</code> at start. <span class="probe">FakeTelegram records the setMyCommands call</span></li>
+      </ul>
+
+      <h4>3. Time lines</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-37"><code class="status">[x]</code> Every message to the assistant starts with a line giving when it was sent (Telegram's time, the Mac's zone), the gap since the previous message, the time since the last reply, and any delay of 60 s or more. <span class="probe">Relayer's timestamp tests ported and passing</span></li>
+        <li data-isc="ISC-38"><code class="status">[x]</code> Every reply, including send.ts sends, starts with a short line like <code>[Thu 3 Dec 2026, 07:41:29 (UTC+00:00)]</code>; menus do not. <span class="probe">unit tests on the send path and on send.ts</span></li>
+        <li data-isc="ISC-39"><code class="status">[x]</code> The last-message and last-reply times survive a bridge restart. <span class="probe">test: restart between two messages → the gap is still stated</span></li>
+        <li data-isc="ISC-40"><code class="status">[x]</code> The system prompt tells the assistant what the lines mean and never to write its own. <span class="probe">unit test on the built system prompt</span></li>
+      </ul>
+
+      <h4>4. Testing Strategy</h4>
+      <p>Unit tests for parsing, menus, store and time lines; a live menu walk-through on the phone. Edge cases: a tap on an old menu message, an unknown setting word, two quick taps.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-41"><code class="status">[x]</code> All bridge tests pass. <span class="probe"><code>bun test LIFEOS/RELAY/bridge</code> exits 0</span></li>
+        <li data-isc="ISC-42"><code class="status">[x]</code> Live on Mmm: Jay changes model and voice engine from the phone menu and the next reply uses them. <span class="probe">bridge.log shows setting_changed and the next run's argv model</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 4 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 4: Rich LifeOS context</h3>
+      <p>Give the assistant what the old bridge gave it: who Jay and Mai are, TELOS, hot memory, open sessions, and memory relevant to each message.</p>
+
+      <h4>1. Context block</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-43"><code class="status">[x]</code> <code>lifeos-context.ts</code> builds a static block when a run starts: DA identity, principal identity, principal TELOS, the open-sessions part of PROJECTS.md, principal memory and DA memory, capped at 60 000 characters with a truncation marker, added to the system prompt without duplicating what the PR already adds. <span class="probe">unit test: sources listed, cap enforced, no section appears twice</span></li>
+        <li data-isc="ISC-44"><code class="status">[x]</code> Memory relevant to each message (the old bridge's BM25 look-up) is put in the turn block, capped at 6 000 characters. <span class="probe">unit test with a fixture memory folder</span></li>
+        <li data-isc="ISC-45"><code class="status">[x]</code> When any context file changes, the next message starts a fresh run, so a warm run never answers from stale identity. <span class="probe">unit test: touch DA_MEMORY.md → next turn respawns</span></li>
+      </ul>
+
+      <h4>2. Testing Strategy</h4>
+      <p>Fixture-based unit tests; one live question that should be answered from context alone.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-46"><code class="status">[]</code> Live on Mmm: “What are my goals for 2026?” is answered with G0–G3 without a Read of TELOS. <span class="probe">bridge.log for that turn shows no Read tool call</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 5 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 5: Voice in through JVOS STT</h3>
+      <p>Voice notes go to Jay's own speech service on Yummy, exactly as the old bridge did, reached from Mmm over Tailscale during development. JVOS itself is not changed. Until it is reachable, a voice note gets the plain “voice transcription is offline” reply.</p>
+      <figure>
+        <!-- {{IMAGE: Voice note to JVOS STT, then to the assistant, then a switch between ElevenLabs and Fish}} (pending: image generation failed, OpenAI key deactivated; fill via Image Generation workflow into relay-fork-telegram-plus/voice.png) -->
+        <figcaption>JVOS STT in; ElevenLabs or Fish out (Phase 6).</figcaption>
+      </figure>
+
+      <h4>1. Transcription</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-47"><code class="status">[]</code> <code>transcribeAudio</code> posts the note to JVOS's OpenAI-style endpoint (<code>POST &lt;stt.url&gt;/audio/transcriptions</code>, multipart <code>file</code> as <code>audio/ogg</code> plus <code>model</code>, Bearer token from the owner-only <code>~/.config/jaysveryownstt/token</code> of 32+ characters) and reads the <code>text</code> field; <code>stt.url</code> is set per Mac in <code>bridge-config.json</code> (Mmm: <code>https://yummy.&lt;your-tailnet&gt;.ts.net:47000/v1</code>). <span class="probe">unit test against a stand-in JVOS server checks method, path, fields, type and header</span></li>
+        <li data-isc="ISC-48"><code class="status">[]</code> JVOS failures get the old bridge's plain replies: offline, starting up (503), auth failed (401), and could-not-transcribe. <span class="probe">unit tests for each status</span></li>
+        <li data-isc="ISC-49"><code class="status">[]</code> Known silence phantoms (“Thank you for watching”, “you”, “.”) are treated as a silent note; if ffmpeg is present, a note with mean volume under −60 dB is answered “that note was silent” without calling JVOS. <span class="probe">unit test with the 5 Dec silent sample (voice-samples/0151-01_failed-silent.ogg)</span></li>
+        <li data-isc="ISC-50"><code class="status">[]</code> The transcript is echoed as “🎙️ …” before the answer. <span class="probe">FakeTelegram test</span></li>
+      </ul>
+
+      <h4>2. Download robustness</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-51"><code class="status">[]</code> A failed Telegram file download logs the real error (name, code, message cut at “bot”) and retries once after 2 s on a network error. <span class="probe">unit test: fetch throws ECONNRESET once → second try succeeds; log line has no token</span></li>
+        <li data-isc="ISC-52"><code class="status">[]</code> The 5 Dec <code>TEST DIAGNOSTIC</code> and <code>TEST CHANGE</code> edits are replaced by the permanent code above. <span class="probe"><code>rg -n "TEST DIAGNOSTIC|TEST CHANGE" LIFEOS/RELAY/bridge</code> finds nothing</span></li>
+      </ul>
+
+      <h4>3. Testing Strategy</h4>
+      <p>Stand-in JVOS server for unit tests; live voice notes from the phone once Yummy's JVOS is reachable from the Mac under test.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-97"><code class="status">[]</code> Yummy's JVOS at <code>https://yummy.&lt;your-tailnet&gt;.ts.net:47000/v1</code> transcribes a voice sample sent from Mmm with Mmm's token, and Mmm's <code>stt.url</code> points at it. <span class="probe">from Mmm, a curl POST of <code>reference/voice-samples/0152-05_speech.ogg</code> to <code>/v1/audio/transcriptions</code> with the bearer token returns HTTP 200 and non-empty text</span></li>
+        <li data-isc="ISC-53"><code class="status">[]</code> Live: five voice notes from the phone are transcribed by JVOS and answered. <span class="probe">bridge.log shows 5 transcriptions with JVOS as the model and 5 replies</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 6 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 6: Voice out — ElevenLabs and Fish</h3>
+      <p>Spoken replies with an easy switch. ElevenLabs is the default; Fish runs only on its free model.</p>
+
+      <h4>1. Providers</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-54"><code class="status">[]</code> <code>tts.ts</code> defines <code>speak(text) → {audio, mime, filename}</code> and picks the provider from the voice-engine setting. <span class="probe">unit test: engine setting selects the provider</span></li>
+        <li data-isc="ISC-55"><code class="status">[]</code> The ElevenLabs provider is ported: voice id from <code>LIFEOS_CONFIG</code> <code>da.voices.main</code>, <code>eleven_turbo_v2_5</code>, <code>opus_48000_64</code> OGG sent as a voice note, pronunciation rules and homographs applied, speed setting honoured. <span class="probe">unit test with a stand-in fetch checks URL, headers and body</span></li>
+        <li data-isc="ISC-56"><code class="status">[]</code> The Fish provider calls FishTTS with the model forced to <code>s2.1-pro-free</code>. <span class="probe">unit test: request carries model s2.1-pro-free</span></li>
+        <li data-isc="ISC-57"><code class="status">[]</code> If the chosen engine fails, the text reply is unaffected and <code>voice_reply_failed</code> is logged with the reason. <span class="probe">unit test: missing key → text sent, log has a reason</span></li>
+      </ul>
+
+      <h4>2. Voice modes</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-58"><code class="status">[]</code> Voice mode off/on/once is set by <code>/voice</code> or the menu, a trailing “+v” arms once, and <code>[[VOICE]]</code> in a reply forces speech. <span class="probe">unit tests for each trigger</span></li>
+        <li data-isc="ISC-59"><code class="status">[]</code> The spoken text is the model's own <code>SPOKEN:</code> line (no extra Sonnet call), and replies under 8 words are not spoken unless forced. <span class="probe">unit tests</span></li>
+      </ul>
+
+      <h4>3. Testing Strategy</h4>
+      <p>Stand-in fetch for both providers; live listening test on the phone with each engine.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-60"><code class="status">[]</code> Live: with voice on, Jay hears an ElevenLabs reply, switches to Fish in the menu and hears a Fish reply. <span class="probe">bridge.log shows two voice sends with different engines; Jay confirms both played</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 7 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 7: Pictures out</h3>
+      <p>The assistant can send pictures it made or found by writing <code>[[IMG:/absolute/path.png]]</code> on its own line.</p>
+
+      <h4>1. Images</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-61"><code class="status">[]</code> <code>[[IMG:…]]</code> lines are taken out of the shown text and each picture is sent after the text with <code>sendPhoto</code>. <span class="probe">FakeTelegram test: text without the tag, then one photo</span></li>
+        <li data-isc="ISC-62"><code class="status">[]</code> Each picture is checked first: absolute path, a regular file after resolving links, png/jpg/jpeg/webp/gif whose first bytes match, at most 10 MB; otherwise “(couldn't send image: reason)”. <span class="probe">unit tests for each rejection</span></li>
+        <li data-isc="ISC-63"><code class="status">[]</code> The system prompt tells the assistant how to send pictures. <span class="probe">unit test on the built system prompt</span></li>
+      </ul>
+
+      <h4>2. Testing Strategy</h4>
+      <p>Fixture images and fake files for unit tests; one live picture.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-64"><code class="status">[]</code> Live: “send me a picture of a heron” returns a picture on the phone. <span class="probe">bridge.log shows a sendPhoto; Jay confirms it arrived</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 8 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 8: Model and effort picker for background agents</h3>
+      <p>Before a background agent starts, the bridge asks Jay which model and effort to use, with a mini-menu, and starts it with his choice. The design depends on Spike D.</p>
+      <figure>
+        <!-- {{IMAGE: Phone with an inline model and effort menu, a waiting background task beside it}} (pending: image generation failed, OpenAI key deactivated; fill via Image Generation workflow into relay-fork-telegram-plus/picker.png) -->
+        <figcaption>The agent launch waits for a tap; no answer in 2 minutes means Opus at high effort.</figcaption>
+      </figure>
+
+      <h4>1. Picker</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-65"><code class="status">[]</code> A new PreToolUse hook, <code>RelayAgentPicker.hook.ts</code> (matcher <code>Agent</code>), is added to the bridge's <code>GUARD_SETTINGS</code>; with the picker set to ask, it writes a request file to <code>state/agent-pick/</code> and waits. <span class="probe">hook unit test with a temporary state folder</span></li>
+        <li data-isc="ISC-66"><code class="status">[]</code> The bridge sees the request and sends a menu: a model row (Opus/Sonnet/Haiku), an effort row (low to max) and “Use default (Opus high)”, with callback data <code>p:&lt;id&gt;:&lt;choice&gt;</code>. <span class="probe">FakeTelegram test: request file → menu message with those buttons</span></li>
+        <li data-isc="ISC-67"><code class="status">[]</code> A tap is written back and the hook returns <code>permissionDecision: "allow"</code> with <code>updatedInput</code> carrying the chosen model (and effort, if Spike D showed it is honoured). <span class="probe">hook unit test: answer file → exact JSON output</span></li>
+        <li data-isc="ISC-68"><code class="status">[]</code> With no tap in 120 s the hook uses Opus at high effort and the chat is told. <span class="probe">fake-clock test: timeout → Opus high, notice sent</span></li>
+        <li data-isc="ISC-69"><code class="status">[]</code> With the picker set to default, no menu is shown and the default model and effort are applied. <span class="probe">hook unit test</span></li>
+      </ul>
+
+      <h4>2. Testing Strategy</h4>
+      <p>Hook tests with a temporary state folder; a live background task from the phone.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-70"><code class="status">[]</code> Live: a request that spawns a background agent shows the menu, Jay picks Sonnet, and the agent runs on Sonnet; its result arrives later as a new message. <span class="probe">subagent transcript model = Sonnet; bridge.log shows the later reply</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 9 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 9: Remaining fixes from the 5 December test</h3>
+      <p>Folded replies were fixed in Phase 1 and download stalls in Phase 5. These two remain.</p>
+
+      <h4>1. Fixes</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-71"><code class="status">[]</code> Messages sent from the Mac with send.ts reach the thread within 15 s: the bridge sweeps the conversation store every 10 s, not only when a message comes in. <span class="probe">test: a send.ts record appears in the thread log within 15 s with no inbound message</span></li>
+        <li data-isc="ISC-72"><code class="status">[]</code> The health check finds the bridge by a pid file written at start (checked for liveness and command), so a bridge launched as <code>bun index.ts</code> counts as one. <span class="probe">bare launch → <code>bun LIFEOS/TOOLS/RelayStatus.ts --json</code> reports 1 bridge and no health_failed after 3 minutes</span></li>
+      </ul>
+
+      <h4>2. Testing Strategy</h4>
+      <p>Unit tests plus the live start-up self-check.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-73"><code class="status">[]</code> All bridge, guard and rings tests pass. <span class="probe"><code>bun test LIFEOS/RELAY/bridge hooks/lib LIFEOS/RINGS</code> exits 0</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 10 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 10: Pulse status panel</h3>
+      <p>On Macs that run Pulse, a read-only panel shows the bridge's health. The bridge never depends on Pulse.</p>
+
+      <h4>1. Status and panel</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-74"><code class="status">[]</code> <code>RelayStatus.ts --json</code> also reports transport, bot name, queue length, open runs, last received and replied times, model, effort, voice engine and last error. <span class="probe"><code>bun LIFEOS/TOOLS/RelayStatus.ts --json | jq '.queue, .openRuns, .voiceEngine'</code> prints values</span></li>
+        <li data-isc="ISC-75"><code class="status">[]</code> A Pulse panel shows that status. <span class="probe">Interceptor screenshot of the Pulse page with the panel</span></li>
+      </ul>
+
+      <h4>2. Testing Strategy</h4>
+      <p>JSON shape test; visual check in Pulse.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-76"><code class="status">[]</code> The status JSON matches its schema in a unit test. <span class="probe"><code>bun test LIFEOS/TOOLS</code> status test passes</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- Phase 11 -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 11: Deploy on Mmm; Yummy and Tasty after their upgrade</h3>
+      <p>Apply the branch to Mmm's installed LifeOS the reversible way and start using it: a fully working version to play and test with (amendment 2). No soak and no automated test campaign (amendment 1). Yummy and Tasty stay untouched until Jay has upgraded them to the latest LifeOS and says go; then the branch is rebased onto that version and deployed. Disabling the old bridge and archiving Relayer wait for Jay's say-so.</p>
+      <figure>
+        <!-- {{IMAGE: Mmm lit with its own bot, Yummy and Tasty dimmed as later, the old bridge fading out}} (pending: image generation failed, OpenAI key deactivated; fill via Image Generation workflow into relay-fork-telegram-plus/rollout.png) -->
+        <figcaption>Mmm for development and testing; Yummy and Tasty after their upgrade; the old bridge retires when Jay is happy.</figcaption>
+      </figure>
+
+      <h4>1. Deploy tool</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-77"><code class="status">[]</code> <code>ops/Deploy.ts</code> applies the diff from <code>v8.761.0</code> to <code>relay-plus</code> (leaving out <code>USER/</code>): it backs up every installed file it will touch, patches with fuzz so installer fills survive, refuses to finish with any <code>.rej</code> or <code>.orig</code> left, and writes <code>restore.sh</code>; <code>--check</code> is a dry run and <code>--reapply</code> runs after a LifeOS update. <span class="probe">on Mmm: <code>Deploy.ts --check</code> exits 0; apply then restore.sh returns every file to its backup hash</span></li>
+        <li data-isc="ISC-78"><code class="status">[]</code> The bridge runs under launchd with a full-path command line (on Mmm a plain plist running <code>bun</code>, no Relay host app) and comes back after <code>launchctl kickstart -k</code>. <span class="probe"><code>launchctl list com.lifeos.relay</code> shows a pid before and after kickstart</span></li>
+      </ul>
+
+      <h4>2. Dropped (amendment 1)</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-79"><code class="status">[f]</code> <strong>Dropped:</strong> <s>Mmm runs <code>relay-plus</code> with <code>@Jays_Archon_bot</code>, and the automated sender's A, B and C runs (31, 15 and 15 texts) get exactly one correct reply per text received.</s> <span class="probe">log analysis script over relay logs: answered once = received, wrong = 0</span></li>
+        <li data-isc="ISC-80"><code class="status">[f]</code> <strong>Dropped:</strong> <s>Seven days on Mmm with no lost or doubled replies and no crash loop.</s> <span class="probe">daily <code>RelayStatus.ts --json</code> checks recorded in the ISA</span></li>
+      </ul>
+
+      <h4>3. Yummy and Tasty (after their LifeOS upgrade)</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-81"><code class="status">[]</code> After Yummy and Tasty are upgraded to the latest LifeOS and Jay says go: <code>relay-plus</code> is rebased onto that LifeOS version; each Mac gets <code>/RELAY</code> in its USER <code>.stignore</code> and its already-synced <code>USER/RELAY</code> copies removed before its bridge first starts; each has its own bot and runs <code>relay-plus</code> through Deploy.ts. <span class="probe">per Mac: the version line matches the rebased base, <code>rg -x '/RELAY' ~/.claude/LIFEOS/USER/.stignore</code> matches, and <code>RelayStatus.ts --json</code> reports healthy with its own bot</span></li>
+        <li data-isc="ISC-82"><code class="status">[]</code> When Jay says he is happy with it, Yummy's old Pulse Telegram bridge is turned off. <span class="probe">Pulse <code>[telegram] enabled = false</code> on Yummy, and <code>com.lifeos.relay</code> is the only process polling a Telegram bot there</span></li>
+        <li data-isc="ISC-83"><code class="status">[]</code> When Jay says so, Relayer and Relayer-private are archived, each README pointing to <code>relay-plus</code>. <span class="probe"><code>gh repo view garkpit/Relayer --json isArchived</code> → true (and for Relayer-private)</span></li>
+      </ul>
+
+      <h4>4. Testing Strategy</h4>
+      <p>Jay's own use on Mmm. Edge cases: a LifeOS update overwriting bridge files (Deploy.ts <code>--reapply</code>), Yummy's JVOS unreachable from a Mac (plain “voice offline” reply, text unaffected).</p>
+      <ul class="checklist">
+        <li data-isc="ISC-84"><code class="status">[]</code> After a simulated LifeOS update that restores the stock bridge files, <code>Deploy.ts --reapply</code> brings <code>relay-plus</code> back and the tests pass. <span class="probe">restore stock files → reapply → <code>bun test LIFEOS/RELAY/bridge</code> exits 0</span></li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+  </section>
+
+  <!-- ===== GLOBAL VALIDATION ===== -->
+  <section id="validation">
+    <h2>Validation Commands</h2>
+    <p>Execute these commands to validate the entire plan is complete:</p>
+    <ul class="checklist">
+      <li data-isc="ISC-85"><code class="status">[]</code> Every test in the bridge, guard, rings and status suites passes on <code>relay-plus</code>. <span class="probe"><code>bun test LIFEOS/RELAY/bridge hooks/lib LIFEOS/RINGS LIFEOS/TOOLS</code> exits 0</span></li>
+      <li data-isc="ISC-86"><code class="status">[]</code> Every changed TypeScript file parses. <span class="probe"><code>git diff --name-only e849f1c relay-plus -- '*.ts' | xargs -n1 bun build --no-bundle &gt;/dev/null</code> exits 0</span></li>
+      <li data-isc="ISC-87"><code class="status">[]</code> <strong>Anti:</strong> no phone setting, menu tap or text can switch off or bypass the texting guard. <span class="probe">test: <code>/set hooks off</code>, then a LOCKED write from the texting session → still denied</span></li>
+      <li data-isc="ISC-88"><code class="status">[]</code> <strong>Anti:</strong> the agent picker never overrides a guard decision; an Agent call with <code>isolation</code> stays denied. <span class="probe">hook test: isolation agent → denied whatever is tapped</span></li>
+      <li data-isc="ISC-89"><code class="status">[]</code> <strong>Anti:</strong> the bridge never asks Fish for a paid model (no <code>drama-3</code>, no <code>s2.1-pro</code>). <span class="probe"><code>rg -n "drama-3|s2\.1-pro\"" LIFEOS/RELAY/bridge</code> finds nothing; unit test asserts the model header</span></li>
+      <li data-isc="ISC-90"><code class="status">[]</code> <strong>Anti:</strong> no log or message ever contains the bot token or a URL with it. <span class="probe"><code>rg -n "bot[0-9]{6,}:" ~/.claude/LIFEOS/USER/RELAY ~/.claude/LIFEOS/MEMORY/STATE</code> finds nothing</span></li>
+      <li data-isc="ISC-91"><code class="status">[]</code> <strong>Anti:</strong> no text is ever folded into another text's reply. <span class="probe">burst test: replies = texts, each quoting only its own number</span></li>
+      <li data-isc="ISC-92"><code class="status">[]</code> <strong>Anti:</strong> the context block and turn block never contain secrets. <span class="probe">unit test: built blocks have no <code>API_KEY=</code>, no token-shaped strings</span></li>
+      <li data-isc="ISC-93"><code class="status">[]</code> <strong>Anti:</strong> a non-image file is never sent as a picture. <span class="probe">unit test: a text file named <code>.png</code> is rejected by its first bytes</span></li>
+      <li data-isc="ISC-94"><code class="status">[]</code> <strong>Anti:</strong> the bridge never depends on Pulse; stopping Pulse leaves texting working. <span class="probe">stop Pulse on Mmm → a text is still answered</span></li>
+      <li data-isc="ISC-95"><code class="status">[]</code> <strong>Anti:</strong> the branch contains no secrets, chat ids or personal values (those stay in USER config). <span class="probe"><code>gitleaks detect</code> on the branch diff is clean, and a search for the tg id and token file paths finds nothing</span></li>
+    </ul>
+    <div class="loop">🔁 <strong>The plan is not complete until every box is checked and every command passes. If for some reason a step is not possible to complete, mark it with [f] and move on if possible.</strong></div>
+  </section>
+
+  <!-- ===== NOTES ===== -->
+  <section id="notes">
+    <h2>Notes</h2>
+
+    <h3>Open decisions for Jay</h3>
+    <figure>
+      <!-- {{IMAGE: A fork in a path with question-mark signposts}} (pending: image generation failed, OpenAI key deactivated; fill via Image Generation workflow into relay-fork-telegram-plus/risks.png) -->
+      <figcaption>Settled at the start of the phase that needs each answer; the recommendation is the default if Jay says nothing.</figcaption>
+    </figure>
+    <details>
+      <summary>1. <code>garkpit/LifeOS</code> is a public fork, so <code>relay-plus</code> will be public. Is that fine?</summary>
+      <p class="qa-answer"><strong>Answered (Jay, 5 Dec): yes, fine — carry on.</strong> <strong>Recommendation: yes.</strong> GitHub doesn't allow a private fork of a public repository. The code keeps every personal value (bot token, chat id, JVOS address, voice ids) in USER config and <code>.env</code>, never in the branch, and the last Anti check scans for that. If Jay wants it private anyway, the alternative is a private repository <code>garkpit/LifeOS-relay-plus</code> that isn't a GitHub fork, as with Relayer-private. Needed at: Phase 0.</p>
+    </details>
+    <details>
+      <summary>2. Mmm can't build the Relay host app (old Command Line Tools). Run under launchd without it?</summary>
+      <p class="qa-answer"><strong>Answered (Jay, 5 Dec): paused. Amendment 2: development moved to Mmm, so Mmm runs under a plain launchd plist without the host app.</strong> <strong>Recommendation: yes on Mmm.</strong> The host app only carries macOS privacy grants (contacts and iMessage), which a Telegram-only bridge doesn't need. Deploy.ts writes a plist that runs <code>bun</code> with full paths. Updating the Command Line Tools instead would let Install.ts work as designed. Needed at: Phase 11.</p>
+    </details>
+    <details>
+      <summary>3. Yummy and Tasty must be on LifeOS 8 before they can run <code>relay-plus</code>.</summary>
+      <p class="qa-answer"><strong>Answered (Jay, 5 Dec): agreed.</strong> Development is on Mmm; Yummy and Tasty follow after their upgrade (ISC-81). The old bridge lives in LifeOS 7's Pulse, and Mmm is the Mac evaluating the version 8 upgrade. Rolling out to Yummy and Tasty therefore waits for each Mac's LifeOS 8 upgrade; until then their old bridges keep running. Needed at: Phase 11.</p>
+    </details>
+    <details>
+      <summary>4. Spoken text: the model's own SPOKEN: line (PR 3160), or a separate Sonnet summary (old bridge)?</summary>
+      <p class="qa-answer"><strong>Answered (Jay, 5 Dec): agreed — the SPOKEN: line.</strong> <strong>Recommendation: the SPOKEN: line.</strong> It is written in the same turn, so it adds no time and costs nothing extra. The old bridge's Sonnet summary added 4–6 s and a second model call. Easy to revisit if the spoken versions feel worse. Needed at: Phase 6.</p>
+    </details>
+    <details>
+      <summary>5. Desk hooks on or off by default for texts?</summary>
+      <p class="qa-answer"><strong>Recommendation kept (no objection raised).</strong> <strong>Recommendation: on, with the switch in /settings.</strong> Relayer measured texts two to three times faster with hooks off, but off also drops memory look-ups, memory saving and the web-page safety check. With warm runs most hook cost is paid once per run, not per text. Spike E decides how “off” can skip desk hooks without dropping the guard. Needed at: Phase 3.</p>
+    </details>
+    <details>
+      <summary>6. If Fish fails, fall back to ElevenLabs automatically?</summary>
+      <p class="qa-answer"><strong>Recommendation kept (no objection raised).</strong> <strong>Recommendation: no.</strong> Send the text reply, log the reason, and leave the choice in /settings. A silent fallback would hide a broken engine. Needed at: Phase 6.</p>
+    </details>
+    <details>
+      <summary>7. Old-bridge extras not picked in the interview — leave out for now?</summary>
+      <p class="qa-answer">Not in scope unless Jay asks: memory proposals with Yes/No/Edit buttons, BabelFish plain-English rewrites, swipe-reply routing to other sessions, the PollWatch stall watchdog, image cleanup after reading. Each could become a later phase.</p>
+    </details>
+
+    <details>
+      <summary>8. Syncthing was copying the bridge's state between Macs.</summary>
+      <p class="qa-answer"><strong>Answered (Jay, 5 Dec): add <code>/RELAY</code> to the ignore list.</strong> The shared USER folder included <code>USER/RELAY</code> (bridge config, thread, conversation store, held-action approvals, voice inbox). <code>/RELAY</code> is now ignored on Mmm (ISC-96). Yummy and Tasty need the same line, and their already-synced copies removed, before their own bridges start (ISC-81).</p>
+    </details>
+
+    <h3>Engine sketch</h3>
+<pre><code>// engine.ts — one warm run per conversation (simplified)
+class ConversationRun {
+  private child = spawn("claude", [
+    "--print", "--input-format", "stream-json", "--output-format", "stream-json",
+    "--include-partial-messages", "--verbose",
+    "--model", settings.model, "--effort", settings.effort,
+    "--setting-sources", "user", "--settings", GUARD_SETTINGS,
+    "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+    "--allowedTools", ALLOWED_TOOLS,
+    "--append-system-prompt", systemPrompt(soul, toolContract, lifeosContext()),
+    ...(resumeId ? ["--resume", resumeId] : ["--session-id", newId]),
+  ], { cwd: CLAUDE_DIR, env: scrubbedEnv() });
+
+  private queue: Turn[] = [];          // strict FIFO: one turn in flight
+  private liveTasks = 0;               // from task_started / task_notification events
+
+  async ask(turn: Turn): Promise<void> {
+    await this.idle();                 // wait for the previous result
+    this.child.stdin.write(JSON.stringify({ type: "user",
+      message: { role: "user", content: stampLine(turn) + relevantMemory(turn) + turn.text } }) + "\n");
+    // stream_event text deltas → stream.ts; "result" → final edit, buttons, voice, images
+  }
+  // keepready timer only starts when queue is empty AND liveTasks === 0 (cap 60 min)
+}</code></pre>
+
+    <h3>Lessons carried over</h3>
+    <ul>
+      <li><code>--allowedTools</code> alone restricts nothing when desk settings auto-approve; the guard and <code>--tools</code> do the restricting (Relayer D-4).</li>
+      <li>Leaving model and effort unset inherits the desk's xhigh effort and is slow; always pass both (Relayer D-9; PR 3160 passes neither today).</li>
+      <li><code>ANTHROPIC_API_KEY</code> in the child's environment bills every text to the API; the scrub must stay (old bridge invoice incident).</li>
+      <li>Telegram connections reset every few minutes on Jay's Macs; every Telegram call needs a timeout and a retry (Relayer, and the 5 Dec ECONNRESETs).</li>
+      <li>A file download URL contains the bot token; never log it (old bridge comment; 5 Dec diagnostic).</li>
+      <li>The LifeOS updater can skip or overwrite bridge files (RINGS was missing on Mmm); Deploy.ts <code>--reapply</code> exists for that.</li>
+    </ul>
+  </section>
+
+  <!-- ===== AMENDMENTS ===== -->
+  <section id="amendments">
+    <h2>Amendments</h2>
+    <details>
+      <summary>2026-12-05T06:40:00Z — Jay's answers: build and run on Yummy, no Mmm stage, no soak</summary>
+      <p>Jay answered the open decisions: the public fork is fine; a Mac must be on LifeOS 8 (agreed); the spoken text is the model's own SPOKEN: line (agreed); Mmm's host app is paused for a later phase. He also cut the rollout ceremony: no Mmm stage, no automated test campaign, no 7-day soak — build it and run it on Yummy, where he will use it and fix bugs as he finds them; Tasty can follow. ISC-79 and ISC-80 are dropped; ISC-21, 28, 42, 46, 77 and 94 now run on Yummy; ISC-81 to 83 are rescoped to Yummy and to Jay's say-so. The work continues in a session on Yummy from a hand-copied <code>~/Projects/RelayFork</code>, because Rex could not link this session to Yummy.</p>
+    </details>
+    <details>
+      <summary>2026-12-05T07:05:00Z — Develop on Mmm; Yummy and Tasty after their upgrade; per-Mac sync; JVOS over Tailscale</summary>
+      <p>Jay moved development to Mmm, so there is a fully working version to play and test with that leaves Yummy and Tasty alone until he has upgraded them to the latest LifeOS and says go. Live checks are back on Mmm with <code>@Jays_Archon_bot</code>; ISC-78 now states a plain launchd plist without the host app; ISC-81 covers the later rebase-and-deploy to Yummy and Tasty. Two criteria were added: ISC-96, <code>/RELAY</code> excluded from the Syncthing-shared USER folder on Mmm (done, because bridge state had been copying to the other Macs), and ISC-97, Yummy's JVOS reachable from Mmm over Tailscale (it currently times out; Jay's task).</p>
+    </details>
+  </section>
+
+</main>
+</body>
+</html>
