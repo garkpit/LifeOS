@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Plan: Relay+ Telegram threads</title>
+<style>
+  :root {
+    --ink: #0f2a44;
+    --ink-soft: #3d5570;
+    --muted: #6b7f94;
+    --paper: #ffffff;
+    --wash: #f4f8fb;
+    --line: #dbe5ee;
+    --accent: #229ED9;
+    --accent-soft: #e3f3fb;
+    --ok: #1f8a5b;
+    --warn: #b7791f;
+    --bad: #c0392b;
+    --radius: 10px;
+    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--wash); color: var(--ink); font: 16px/1.6 var(--font); }
+  main { max-width: 980px; margin: 0 auto; padding: 48px 28px 96px; background: var(--paper); min-height: 100vh; box-shadow: 0 0 0 1px var(--line); }
+  h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 12px; letter-spacing: -0.01em; }
+  h2 { font-size: 1.45rem; margin: 56px 0 14px; padding-bottom: 8px; border-bottom: 2px solid var(--accent-soft); }
+  h3 { font-size: 1.15rem; margin: 32px 0 10px; }
+  h4 { font-size: 1rem; margin: 24px 0 8px; color: var(--ink-soft); }
+  p, li { color: var(--ink); }
+  a { color: var(--accent); }
+  code { font-family: var(--mono); font-size: 0.86em; background: var(--wash); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
+  pre { font-family: var(--mono); font-size: 0.84rem; background: #0f2a44; color: #e8f1f8; border-radius: var(--radius); padding: 16px 18px; overflow-x: auto; line-height: 1.5; }
+  pre code { background: none; border: 0; padding: 0; color: inherit; }
+  figure { margin: 24px auto; text-align: center; }
+  figure img { max-width: 100%; width: 760px; border-radius: var(--radius); border: 1px solid var(--line); }
+  figcaption { font-size: 0.88rem; color: var(--muted); margin-top: 8px; }
+  details.meta { margin: 8px 0 20px; font-size: 0.88rem; color: var(--ink-soft); }
+  details.meta dl { display: grid; grid-template-columns: 130px 1fr; gap: 4px 16px; margin: 10px 0 0; }
+  details.meta dt { font-weight: 600; color: var(--muted); }
+  details.meta dd { margin: 0; word-break: break-word; }
+  summary { cursor: pointer; font-weight: 600; }
+  .callout { background: var(--accent-soft); border-left: 4px solid var(--accent); border-radius: var(--radius); padding: 14px 18px; margin: 20px 0; font-size: 0.93rem; }
+  .callout p { margin: 0; }
+  .files ul { list-style: none; padding: 0; }
+  .files li { padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 0.93rem; }
+  .tag { display: inline-block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; border-radius: 4px; padding: 1px 7px; margin-right: 6px; }
+  .tag.existing { background: var(--wash); color: var(--ink-soft); border: 1px solid var(--line); }
+  .tag.new { background: var(--accent); color: #fff; }
+  .tag.ref { background: #fff7e6; color: var(--warn); border: 1px solid #f3dcae; }
+  .phase { border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 22px 18px; margin: 26px 0; }
+  .phase > h3 { margin-top: 18px; }
+  ul.checklist { list-style: none; padding-left: 0; }
+  ul.checklist li { padding: 7px 0 7px 2px; border-bottom: 1px solid var(--wash); }
+  code.status { font-weight: 700; color: var(--accent); background: var(--accent-soft); border-color: #bfe3f5; margin-right: 6px; }
+  .probe { display: block; font-size: 0.84rem; color: var(--muted); margin-top: 2px; }
+  .probe::before { content: "probe · "; font-weight: 600; color: var(--ink-soft); }
+  .loop { background: #fff7e6; border: 1px solid #f3dcae; border-radius: var(--radius); padding: 10px 14px; font-size: 0.9rem; margin-top: 14px; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin: 14px 0; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: var(--wash); color: var(--ink-soft); font-weight: 600; }
+  .qa-answer { margin: 8px 0 14px; padding: 10px 14px; background: var(--wash); border-radius: var(--radius); }
+  #notes details, #amendments details { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; margin: 10px 0; }
+  .pill { display: inline-block; font-size: 0.78rem; border-radius: 999px; padding: 1px 9px; margin: 0 4px 4px 0; background: var(--wash); border: 1px solid var(--line); color: var(--ink-soft); }
+  .pill.old { border-color: #f3dcae; background: #fff7e6; color: var(--warn); }
+  .pill.relayer { border-color: #cfe9da; background: #eefaf3; color: var(--ok); }
+  .pill.pr { border-color: #bfe3f5; background: var(--accent-soft); color: var(--accent); }
+  .pill.fix { border-color: #f1c9c4; background: #fdf0ee; color: var(--bad); }
+</style>
+<style>
+  .maybe { border: 1px dashed var(--warn); border-radius: var(--radius); padding: 4px 20px 12px; margin: 18px 0; background: #fffaf0; }
+  .maybe h3 { color: var(--warn); }
+  .diagram { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+  .gate { border-left: 4px solid var(--accent); background: var(--accent-soft); padding: 10px 16px; border-radius: 6px; margin: 16px 0; }
+</style>
+</head>
+<body>
+<main>
+
+  <header>
+    <h1>Plan: Relay+ Telegram threads</h1>
+    <p>Each Telegram topic in the bot chat becomes its own conversation, with its own Claude process, session, memory, settings, project folder and safety holds. Status labels on the topic names, a <code>/status</code> command, a context warning, <code>/handover</code>, and a way to move a topic's session into a Rex tab and back.</p>
+    <details class="meta">
+      <summary>Metadata</summary>
+      <dl>
+        <dt>created</dt>      <dd>2026-12-13T07:10:00Z</dd>
+        <dt>modified</dt>     <dd>2026-12-13T07:10:00Z</dd>
+        <dt>commits</dt>      <dd>5b99864 (branch base, relay-plus), 1b81cfa (plan files on relay-plus-threads)</dd>
+        <dt>agent name</dt>   <dd>Mai (Claude Code, Opus 5.5)</dd>
+        <dt>session id</dt>   <dd>118678da-3ac4-4e44-817d-ee5351889738</dd>
+        <dt>back refs</dt>    <dd>relay-plus-threads.ideas.md (T1–T15, Jay's Telegram discussion 2026-12-13), relay-fork-telegram-plus.html (the Relay+ plan this builds on)</dd>
+        <dt>forward refs</dt> <dd>none yet</dd>
+        <dt>isa</dt>          <dd>relay-plus-threads.isa.md — system of record for state/criteria/probes (join: data-isc)</dd>
+        <dt>handover</dt>     <dd>relay-plus-threads.handover.md — session entry point; read first when resuming</dd>
+      </dl>
+    </details>
+  </header>
+
+  <aside class="callout isa-pairing">
+    <p><strong>⚙️ Algorithm-paired plan.</strong> This document has an ISA sidecar — <code>relay-plus-threads.isa.md</code> — which is the <strong>system of record</strong> for state, criteria (ISCs), test probes, decisions, changelog, and verification evidence. This HTML owns the narrative, images, and presentation. The two are joined by <code>data-isc</code> IDs; checklist status markers below are <strong>read-only reflections</strong> synced one-way from the ISA at phase exits. To change scope or criteria, edit the ISA first. Building this plan with the PAI Algorithm? <strong>Adopt the sidecar as the run's working ISA</strong> — never create a parallel one. <strong>Resuming in a new session?</strong> Start at the handover sidecar — <code>relay-plus-threads.handover.md</code> — it gets any human or agent up to speed in one read. No Algorithm installed? Ignore the sidecars; this document stands alone.</p>
+  </aside>
+
+  <div class="gate"><strong>Nothing is built yet.</strong> Jay reviews Phase 1 before any code is written. Phase 1 starts with a spike (a throwaway check against the test bot) because several later choices depend on what Telegram actually allows in a private chat with topics.</div>
+
+  <figure>
+    <!-- {{HERO_IMAGE: one phone chat split into several labelled topics, each wired to its own Claude process}} -->
+    <figcaption>One bot chat, many topics, each its own conversation. (Image slot: to be generated once the OpenAI key works again.)</figcaption>
+  </figure>
+
+  <section id="purpose">
+    <h2>Purpose</h2>
+    <p>Jay talks to his DA from his phone through Relay+, the Telegram bridge on Mmm. Today everything he says lands in one long conversation. He wants several conversations running side by side in the same bot chat, one per Telegram topic: one about HAIA, one about a trip, one about Seldon, each with its own Claude process and memory, each showing at a glance whether it is working, finished, or waiting on him. And when a topic needs proper desk work, he wants to move it to a Rex tab on the Mac and later carry on from the phone, with nothing lost.</p>
+  </section>
+
+  <section id="problem">
+    <h2>Problem</h2>
+    <p>The bridge keys everything by person. <code>threadIdFor</code> in <code>telegram.ts</code> gives every direct message the same thread id (<code>telegram;-;&lt;sender&gt;</code>), so one person has one conversation, one Claude session, one memory. Telegram's threaded mode for bots (topics in the private chat) sends a <code>message_thread_id</code> with each message, which the bridge ignores today. Replies would land in the wrong place and topics would share one session.</p>
+    <p>Worse, the safety holds are per person too. When the guard holds an action (a send, a deletion) waiting for Jay's yes, it is stored under his sender id in <code>texting-auth.json</code>. With topics, a 👍 meant for a harmless question in one topic could approve a held send in another. That has to be fixed in the same step that turns topics on, never after.</p>
+    <p>Other limits show up as soon as there are several conversations: the cap of 4 open Claude processes is a constant (<code>MAX_OPEN_RUNS</code> in <code>engine.ts</code>), settings apply to everything at once, every run starts in the same folder, and there is no quick way to see which topic is doing what or how full its context is.</p>
+    <figure>
+      <!-- {{PROBLEM_IMAGE: many topics funnelling into one session and one shared safety hold}} -->
+      <figcaption>Today: every topic would funnel into one session and share one safety hold.</figcaption>
+    </figure>
+  </section>
+
+  <section id="solution">
+    <h2>Solution</h2>
+    <p>Make the topic, not the person, the unit of conversation. A message's thread id gains its topic (<code>telegram;-;&lt;sender&gt;;t&lt;message_thread_id&gt;</code>); a message with no topic keeps today's id, so the plain chat carries on exactly as now. Because the run pool, the Claude session map (<code>sessionKey(sender, thread)</code>) and the written thread memory (<code>threadDir(sender, thread)</code>) are already keyed by thread, a per-topic thread id gives each topic its own process, session and memory almost for free. The work is in the edges: replies, typing, pictures and files must go back to the right topic; holds must be keyed by topic; a 👍 reaction (which Telegram sends without a topic) must be traced back through the bridge's own record of what it sent.</p>
+    <p>On top of that foundation, a small per-topic store holds what each topic carries: its base name, Jay's own tags, its status, its setting overrides, its project folder, its session time-to-live and whether Rex has it. Every new command (<code>/tag</code>, <code>/name</code>, <code>/folder</code>, <code>/status</code>, <code>/handover</code>, <code>/rex</code>) is answered by the bridge itself, never by the model, the same way <code>/settings</code> is today.</p>
+    <figure>
+      <svg class="diagram" viewBox="0 0 820 250" role="img" aria-label="Each topic maps to its own run, session, memory and hold">
+        <style>
+          .b{fill:#e3f3fb;stroke:#229ED9;stroke-width:1.5} .g{fill:#f4f8fb;stroke:#dbe5ee;stroke-width:1.5}
+          .t{font:600 14px -apple-system,Helvetica,Arial,sans-serif;fill:#0f2a44} .s{font:12px -apple-system,Helvetica,Arial,sans-serif;fill:#3d5570}
+          .a{stroke:#229ED9;stroke-width:1.5;fill:none;marker-end:url(#h)}
+        </style>
+        <defs><marker id="h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#229ED9"/></marker></defs>
+        <rect class="g" x="10" y="20" width="200" height="210" rx="10"/>
+        <text class="t" x="28" y="46">Bot chat (topics)</text>
+        <rect class="b" x="28" y="62" width="164" height="40" rx="8"/><text class="t" x="40" y="87">⏳ HAIA</text>
+        <rect class="b" x="28" y="114" width="164" height="40" rx="8"/><text class="t" x="40" y="139">✅ Japan trip</text>
+        <rect class="b" x="28" y="166" width="164" height="40" rx="8"/><text class="t" x="40" y="191">❓ 🏠 Seldon</text>
+        <path class="a" d="M192 82 H300"/><path class="a" d="M192 134 H300"/><path class="a" d="M192 186 H300"/>
+        <rect class="g" x="300" y="62" width="500" height="40" rx="8"/><text class="s" x="314" y="87">own claude process · own session · own memory · own hold · cwd ~/Projects/HermesArea-DEV</text>
+        <rect class="g" x="300" y="114" width="500" height="40" rx="8"/><text class="s" x="314" y="139">own claude process · own session · own memory · own hold · default folder</text>
+        <rect class="g" x="300" y="166" width="500" height="40" rx="8"/><text class="s" x="314" y="191">own claude process · own session · own memory · held send waiting ✅/❌</text>
+      </svg>
+      <figcaption>The topic is the key. The label on its name shows its state; everything behind it is separate.</figcaption>
+    </figure>
+  </section>
+
+  <section id="files" class="files">
+    <h2>Relevant Files</h2>
+    <p>Paths are relative to the repo checkout <code>~/Projects/RelayFork/LifeOS</code>; <code>bridge/</code> means <code>LifeOS/install/LIFEOS/RELAY/bridge/</code>.</p>
+
+    <h3>Existing Files</h3>
+    <ul>
+      <li><span class="tag existing">existing</span> <code>bridge/telegram.ts</code> — <code>threadIdFor</code> and <code>mapUpdate</code> turn Telegram updates into bridge messages; every send call (<code>sendMessage</code>, <code>sendChatAction</code>, files) needs <code>message_thread_id</code>.</li>
+      <li><span class="tag existing">existing</span> <code>bridge/agent-context.ts</code> — <code>sessionKey(sender, thread)</code>, already per thread.</li>
+      <li><span class="tag existing">existing</span> <code>bridge/session.ts</code> — the session map and <code>SESSION_TTL_MS</code> (6 h), the hold logic (<code>loadAuth</code>, <code>heldSummary</code>, approve and refuse), keyed by sender today.</li>
+      <li><span class="tag existing">existing</span> <code>bridge/engine.ts</code> — <code>RunPool</code> and <code>MAX_OPEN_RUNS = 4</code>.</li>
+      <li><span class="tag existing">existing</span> <code>bridge/index.ts</code> and <code>bridge/handler.ts</code> — the main loop, callback taps, album grouping, pending reply retries, held-action lines.</li>
+      <li><span class="tag existing">existing</span> <code>bridge/settings.ts</code> and <code>bridge/tg-settings.ts</code> — <code>ChatSettings</code> and the <code>/settings</code> inline menu.</li>
+      <li><span class="tag existing">existing</span> <code>bridge/thread.ts</code> — the bridge's own written memory per thread (summaries plus every message retrievable whole), which T15 relies on.</li>
+      <li><span class="tag existing">existing</span> <code>bridge/run-spec.ts</code> — builds the run's environment, including <code>LIFEOS_TEXTING_THREAD</code>, and the settings sources the guard depends on.</li>
+      <li><span class="tag existing">existing</span> <code>LifeOS/install/hooks/TextingGuard.hook.ts</code> and <code>hooks/lib/texting-guard-core.ts</code> — the guard that holds actions and reads <code>texting-auth.json</code>.</li>
+      <li><span class="tag existing">existing</span> <code>bridge/testing/FakeTelegram.ts</code> and <code>bridge/testing/fake-claude.ts</code> — the offline stand-ins every new test uses.</li>
+    </ul>
+
+    <h3>New Files</h3>
+    <ul>
+      <li><span class="tag new">new</span> <code>~/Projects/RelayFork/specs/spikes/G-topics.md</code> — the Phase 1 spike's findings (what Telegram and Claude Code actually do).</li>
+      <li><span class="tag new">new</span> <code>~/Projects/RelayFork/spikes/topics-probe.ts</code> — the throwaway spike script against the test bot.</li>
+      <li><span class="tag new">new</span> <code>bridge/topics.ts</code> — the topic key and the per-topic store (<code>topics.json</code> in the bridge state folder).</li>
+      <li><span class="tag new">new</span> <code>bridge/labels.ts</code> — the label state machine and the rate-limited rename queue.</li>
+      <li><span class="tag new">new</span> <code>bridge/topic-commands.ts</code> — <code>/tag</code>, <code>/untag</code>, <code>/name</code>, <code>/folder</code>, <code>/status</code>, <code>/handover</code>.</li>
+      <li><span class="tag new">new</span> <code>bridge/rex.ts</code> — opening a topic's session in Rex, noticing the tab close, bringing it back.</li>
+      <li><span class="tag new">new</span> <code>bridge/topics.test.ts</code>, <code>labels.test.ts</code>, <code>topic-settings.test.ts</code>, <code>status.test.ts</code>, <code>rex-handoff.test.ts</code>, and <code>hooks/lib/texting-guard-topics.test.ts</code>.</li>
+    </ul>
+  </section>
+
+  <section id="phases">
+    <h2>Implementation Phases</h2>
+    <p><strong>IMPORTANT:</strong> Execute every phase and task step by step, in order, top to bottom. Probes run from <code>~/Projects/RelayFork/LifeOS</code>.</p>
+    <p>Status markers: <code>[]</code> idle · <code>[wip]</code> in progress · <code>[x]</code> complete · <code>[f]</code> failed. All start as <code>[]</code>. Status authority lives in the ISA sidecar; markers here are read-only reflections updated by the Isa Sync subworkflow at phase exits.</p>
+    <p>Every phase ends with a live check on Mmm and with Jay playing with it. That matches how Relay+ itself was built: no soak period and no automated test campaigns.</p>
+
+    <!-- ===== PHASE 1 ===== -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 1: Each topic its own conversation, with holds per topic (T1, T2, T15)</h3>
+      <p>The foundation. Turn on threaded mode for the test bot, find out exactly what Telegram sends and accepts, then make the topic the key for runs, sessions, memory and safety holds. Safety (T2) lands in the same phase as topics (T1): there is never a build where topics work and holds are still per person. T15 (coming back to a quiet topic) is mostly free here, because the existing session time-to-live and written memory become per topic as soon as the key does.</p>
+      <figure>
+        <!-- {{PHASE_IMAGE: message_thread_id flowing into one key that picks run, session, memory and hold}} -->
+        <figcaption>One key per topic picks the run, the session, the memory and the hold.</figcaption>
+      </figure>
+
+      <h4>1.1 Spike: what Telegram and Claude Code actually do</h4>
+      <p>A throwaway script against the test bot on Mmm, plus two short Claude Code checks. No bridge code changes. Findings go in <code>specs/spikes/G-topics.md</code>, the same way spikes A–F were recorded. Threaded mode has to be switched on for the bot in BotFather first, by Jay or by Mai through Telegram Web.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-1"><code class="status">[]</code> Threaded mode is on for the test bot: <code>getMe</code> reports <code>has_topics_enabled: true</code>.</li>
+        <li data-isc="ISC-2"><code class="status">[]</code> The spike records which updates carry <code>message_thread_id</code> in a private chat with topics: messages, callback taps, and reactions (which are expected to arrive without one).</li>
+        <li data-isc="ISC-3"><code class="status">[]</code> The spike records whether <code>sendMessage</code>, <code>sendChatAction</code>, <code>sendPhoto</code>, <code>sendVoice</code> and <code>sendDocument</code> accept <code>message_thread_id</code> there and land in that topic.</li>
+        <li data-isc="ISC-4"><code class="status">[]</code> The spike records whether <code>editForumTopic</code> works in the private chat, whether each rename drops a "topic renamed" line into the chat, and how fast renames can go before Telegram answers 429.</li>
+        <li data-isc="ISC-5"><code class="status">[]</code> The spike records whether a run started the bridge's way in a project folder loads that folder's <code>CLAUDE.md</code>, and whether it reads that folder's <code>.claude/settings.json</code>.</li>
+        <li data-isc="ISC-6"><code class="status">[]</code> The spike records whether <code>claude --resume &lt;id&gt;</code> opened interactively and then quit keeps the same session id, so a later headless resume sees the turns typed in between.</li>
+      </ul>
+
+      <h4>1.2 The topic is the key</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-7"><code class="status">[]</code> <code>threadIdFor</code> gives a message with a <code>message_thread_id</code> its own thread id, and a message without one keeps today's id.</li>
+        <li data-isc="ISC-8"><code class="status">[]</code> Two topics get two separate runs in the run pool and two separate Claude session ids.</li>
+        <li data-isc="ISC-9"><code class="status">[]</code> Each topic's written memory lives in its own thread folder, and a fresh session in topic A (after the time-to-live) is given only topic A's memory.</li>
+        <li data-isc="ISC-10"><code class="status">[]</code> Every reply, typing signal, picture, voice note and file goes back to the topic the message came from.</li>
+        <li data-isc="ISC-11"><code class="status">[]</code> A background agent's report goes to the topic that started it.</li>
+      </ul>
+
+      <h4>1.3 Held actions per topic</h4>
+      <p>The hold store keys by sender and topic, and the guard hook reads the same key from the run's environment. Telegram's reaction updates carry no topic, so a 👍 is traced through the bridge's own record of the messages it sent (the record is per thread already, so a per-topic thread id gives this for free). Anything that can't be traced approves nothing.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-12"><code class="status">[]</code> <code>texting-auth.json</code> keys a hold by sender and topic, and the guard hook reads that same key.</li>
+        <li data-isc="ISC-13"><code class="status">[]</code> A ✅ tap approves the hold of the topic its message sits in.</li>
+        <li data-isc="ISC-14"><code class="status">[]</code> A 👍 reaction approves only when the bridge's sent-message record places that message in the topic that holds the action.</li>
+        <li data-isc="ISC-15"><code class="status">[]</code> <strong>Anti:</strong> a yes, 👍 or ✅ in topic B never approves topic A's held action.</li>
+        <li data-isc="ISC-16"><code class="status">[]</code> <strong>Anti:</strong> a reaction or tap whose topic can't be determined approves nothing, and the bridge logs it.</li>
+        <li data-isc="ISC-17"><code class="status">[]</code> A refusal in one topic clears only that topic's hold.</li>
+      </ul>
+
+      <h4>1.4 Testing Strategy</h4>
+      <p>Offline tests with FakeTelegram and fake-claude, extended so FakeTelegram records <code>message_thread_id</code> on every call and can send updates from several topics. Edge cases: interleaved messages in two topics, an album split across topics, a reaction on an old message whose record has been compacted away, a tap on a held-action message after the topic's run closed, and the General (no topic) chat.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-18"><code class="status">[]</code> <code>bun test LifeOS/install/LIFEOS/RELAY LifeOS/install/hooks</code> — the whole bridge and guard suite passes.</li>
+        <li data-isc="ISC-19"><code class="status">[]</code> <strong>Anti:</strong> a chat without topics behaves exactly as on <code>relay-plus</code>: the existing test files are unchanged and still pass.</li>
+        <li data-isc="ISC-20"><code class="status">[]</code> Live on Mmm: two topics in the bot chat are answered by two runs (the bridge log shows two distinct topic keys).</li>
+        <li data-isc="ISC-21"><code class="status">[]</code> Jay has tried Phase 1 on Mmm and said go for Phase 2.</li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- ===== PHASE 2 ===== -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 2: Topic labels and Jay's own tags (T3)</h3>
+      <p>The topic name shows its state: 💤 idle (its Claude process closed after the keep-ready time), ⏳ busy, ✅ finished with a result waiting, ❓ waiting on Jay (a question or a held action), ⚠️ failed or stopped. Jay's own tags (<code>/tag 🏠</code>) stay ahead of the status emoji: <code>🏠 ⏳ Seldon</code>. How this is done depends on the spike: if each rename drops a "topic renamed" line into the chat, Jay picks one of the options in Questionables before any label code is written.</p>
+      <figure>
+        <!-- {{PHASE_IMAGE: one topic name cycling through 💤 ⏳ ✅ ❓ ⚠️ with a fixed own tag in front}} -->
+        <figcaption>The status emoji changes; Jay's own tags and the base name stay put.</figcaption>
+      </figure>
+
+      <h4>2.1 Label state and renames</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-22"><code class="status">[]</code> A label state machine maps idle, busy, finished, waiting and failed to 💤 ⏳ ✅ ❓ ⚠️, driven by run events.</li>
+        <li data-isc="ISC-23"><code class="status">[]</code> Each label change renames the topic with <code>editForumTopic</code> to <code>&lt;own tags&gt; &lt;status&gt; &lt;base name&gt;</code>.</li>
+        <li data-isc="ISC-24"><code class="status">[]</code> ✅ and ❓ clear on Jay's next message in that topic; 💤 is set when the run closes at the end of the keep-ready time and clears on his next message.</li>
+        <li data-isc="ISC-25"><code class="status">[]</code> <code>/tag 🏠</code> adds an own tag, <code>/tag</code> alone lists them, <code>/untag 🏠</code> removes one; own tags sit ahead of the status emoji.</li>
+      </ul>
+
+      <h4>2.2 Staying inside Telegram's limits</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-26"><code class="status">[]</code> Renames are queued: only the latest state is sent, at most one rename per topic per interval (set from the spike), and a 429 waits for its <code>retry_after</code>.</li>
+        <li data-isc="ISC-27"><code class="status">[]</code> <strong>Anti:</strong> the bridge never sends more renames than the budget, even when a run flips state quickly.</li>
+        <li data-isc="ISC-28"><code class="status">[]</code> <strong>Anti:</strong> a name Jay sets by hand in Telegram becomes the new base name and is never overwritten.</li>
+        <li data-isc="ISC-29"><code class="status">[]</code> The label approach Jay chose after the spike (rename lines accepted, status in the topic icon, or fewer labels) is recorded before label code is written.</li>
+      </ul>
+
+      <h4>2.3 Testing Strategy</h4>
+      <p>A fake clock drives the rename queue; FakeTelegram answers 429 on demand and emits <code>forum_topic_edited</code> service messages for hand renames.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-30"><code class="status">[]</code> Live on Mmm: a topic shows ⏳ while working and ✅ when done (the bridge log shows both label changes for one topic).</li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- ===== PHASE 3 ===== -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 3: Per-topic settings, project folder, naming and the open-run cap (T4, T5, T9, T14, T15)</h3>
+      <p>Each topic can override the phone settings, run in its own project folder, and be named on request. The cap on open Claude processes becomes a phone setting, because several topics will want to stay warm at once.</p>
+      <p><strong>Why a folder change starts a fresh session:</strong> Claude Code stores sessions per folder, so <code>--resume</code> from a different folder does not find the old one. The new session starts from the topic's written memory (summaries plus every message retrievable whole), the same path T15 uses after the time-to-live.</p>
+      <p><strong>Why the guard needs a check here:</strong> a project folder can carry its own <code>.claude/settings.json</code>, and a setting such as <code>disableAllHooks</code> would switch the guard off. The run must start in the project's folder (so its <code>CLAUDE.md</code> loads) without taking safety settings from it. The spike (ISC-5) tells us which settings sources do that.</p>
+
+      <h4>3.1 Settings per topic</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-31"><code class="status">[]</code> <code>/settings</code> inside a topic asks "this topic or everywhere"; a topic choice is stored per topic and beats the default.</li>
+        <li data-isc="ISC-32"><code class="status">[]</code> Topic overrides cover model and effort; keep-ready and voice fit the same store but are not in the menu yet.</li>
+        <li data-isc="ISC-33"><code class="status">[]</code> Changing a topic's model or effort closes only that topic's run.</li>
+        <li data-isc="ISC-34"><code class="status">[]</code> The open-run cap is a phone setting (2–8, default 4) in place of the constant <code>MAX_OPEN_RUNS</code>.</li>
+        <li data-isc="ISC-35"><code class="status">[]</code> A per-topic session time-to-live (6 hours by default; 24 hours, 3 days or 7 days) decides how long the same Claude session resumes.</li>
+      </ul>
+
+      <h4>3.2 Project folder per topic</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-36"><code class="status">[]</code> <code>/folder &lt;absolute path&gt;</code>, or the exact text <code>work in &lt;absolute path&gt;</code>, sets a topic's folder after the bridge checks it is an existing directory inside the allowed roots, and the bridge says what it set.</li>
+        <li data-isc="ISC-37"><code class="status">[]</code> A topic with a folder starts its run in that folder.</li>
+        <li data-isc="ISC-38"><code class="status">[]</code> Changing the folder starts a fresh Claude session given the topic's written memory.</li>
+        <li data-isc="ISC-39"><code class="status">[]</code> <strong>Anti:</strong> a project folder's own <code>.claude/settings.json</code> can't switch off or weaken the guard: a test folder with <code>disableAllHooks: true</code> and allow-everything permissions still gets its send held until a yes.</li>
+      </ul>
+
+      <h4>3.3 Naming a topic</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-40"><code class="status">[]</code> <code>/name ABC</code>, or the text <code>name this thread ABC</code>, sets the topic's base name.</li>
+        <li data-isc="ISC-41"><code class="status">[]</code> Automatic naming is a setting, off by default; when on, after Jay's third message it offers a short name as a button and never renames without a tap.</li>
+      </ul>
+
+      <h4>3.4 Testing Strategy</h4>
+      <p>Offline tests for the store, the menu scoping and the folder checks (missing folder, a file not a folder, a relative path, a path outside the allowed roots, a symlink that points outside them). A fixture project with hostile settings for the guard check.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-42"><code class="status">[]</code> Live on Mmm: a topic set to a repo folder starts its run there (the bridge log shows the run opened with that folder).</li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- ===== PHASE 4 ===== -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 4: Status, context warning and handover (T10, T13, T11)</h3>
+      <p>Jay prefers a command over a pinned message. <code>/status</code> in a topic gives that topic's line; in the General chat it lists every topic. The context warning follows his 30% rule: once a topic's context passes the limit, one short note offers a Handover button. <code>/handover</code> asks the topic's run to write the project's continuation file, following his continuation-file rule, in the topic's folder.</p>
+      <p>The Mini App behind the chat's menu button is held back: it needs a web page the phone can reach over the internet, which is a separate decision (see Questionables).</p>
+
+      <h4>4.1 /status</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-43"><code class="status">[]</code> <code>/status</code> in a topic shows model, effort, folder, context used (%), the session's cost in £, and last activity.</li>
+        <li data-isc="ISC-44"><code class="status">[]</code> Context used is the last result's input tokens over the model's context window; cost is the run's reported cost converted at a £ rate set in the bridge config.</li>
+        <li data-isc="ISC-45"><code class="status">[]</code> Share of the Max plan appears only if a reliable source exists; otherwise the line says "plan share: not available".</li>
+        <li data-isc="ISC-46"><code class="status">[]</code> <code>/status</code> in the General chat lists every topic, one line each.</li>
+      </ul>
+
+      <h4>4.2 Context warning and /handover</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-47"><code class="status">[]</code> When a topic's context passes the warning level (a setting, default 30%), the bridge posts one short note with a Handover button, once per crossing.</li>
+        <li data-isc="ISC-48"><code class="status">[]</code> <code>/handover</code> (or the button) tells the topic's run to write the project's continuation file in the topic's folder; with no folder set, the bridge asks for one first.</li>
+      </ul>
+
+      <h4>4.3 Testing Strategy</h4>
+      <p>fake-claude emits result events with chosen usage and cost numbers; tests check the arithmetic, the once-only warning across several results, and the exact handover prompt.</p>
+      <ul class="checklist">
+        <li data-isc="ISC-49"><code class="status">[]</code> Live on Mmm: <code>/handover</code> in a topic with a folder leaves a <code>CONTINUATION_&lt;date&gt;_&lt;project&gt;.md</code> in that folder.</li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+
+    <!-- ===== PHASE 5 ===== -->
+    <div class="phase">
+      <h3><code class="status">[]</code> Phase 5: Open a topic in Rex, and bring it back (T6)</h3>
+      <p>A menu command, handled by the bridge, never the model. <strong>On:</strong> the topic stays in Telegram with a note "🖥️ now open in Rex on Mmm" and a 🖥️ label; the headless process closes and <code>claude --resume &lt;session&gt;</code> opens in a Rex tab in the topic's folder. While Rex has it, a Telegram message there gets a "Bring it back?" button, never a second writer. <strong>Off,</strong> by any of: tapping Bring it back, <code>/rex off</code>, or quitting Claude in the Rex tab. The topic then carries on knowing everything said in Rex, because it is the same session.</p>
+      <p>The Rex tab runs the command through a small wrapper that tells the bridge when Claude exits, so quitting in Rex is noticed within seconds, with a periodic check of Rex's window list as a backup. It opens on the Mac the bridge runs on, because the session files live there.</p>
+      <figure>
+        <!-- {{PHASE_IMAGE: one session handed from a phone topic to a desktop terminal tab and back}} -->
+        <figcaption>One session, two front doors, never both at once.</figcaption>
+      </figure>
+
+      <h4>5.1 Handing over to Rex</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-50"><code class="status">[]</code> <code>/rex on</code> (or its menu button) closes the topic's headless run and opens <code>claude --resume &lt;session&gt;</code> in a Rex tab in the topic's folder, on the bridge's own Mac.</li>
+        <li data-isc="ISC-51"><code class="status">[]</code> The topic gets the "🖥️ now open in Rex on &lt;Mac&gt;" note and the 🖥️ label.</li>
+        <li data-isc="ISC-52"><code class="status">[]</code> <code>/rex on</code> while a turn is running waits for it to finish, and says so, instead of cutting it off.</li>
+        <li data-isc="ISC-53"><code class="status">[]</code> <strong>Anti:</strong> a hold that is open when the topic goes to Rex is cleared, so no later tap approves it.</li>
+      </ul>
+
+      <h4>5.2 One writer at a time, and coming back</h4>
+      <ul class="checklist">
+        <li data-isc="ISC-54"><code class="status">[]</code> While Rex has the topic, a Telegram message there gets a "Bring it back?" button and no headless turn runs.</li>
+        <li data-isc="ISC-55"><code class="status">[]</code> <strong>Anti:</strong> the bridge never runs a headless turn on a session open in Rex, from any path: a new message, a tap, a reaction or a background report.</li>
+        <li data-isc="ISC-56"><code class="status">[]</code> Bring it back, <code>/rex off</code>, or quitting Claude in the Rex tab returns the topic; quitting is noticed within 10 seconds.</li>
+        <li data-isc="ISC-57"><code class="status">[]</code> Back in Telegram, the next turn resumes the same session and can answer about what was said in Rex.</li>
+      </ul>
+
+      <h4>5.3 Testing Strategy</h4>
+      <p>A fake <code>rex</code> command records the calls and simulates the tab closing; tests cover the three ways back, a Bring-it-back tap while Rex is busy, and the bridge restarting while a topic is in Rex (the store remembers it).</p>
+      <ul class="checklist">
+        <li data-isc="ISC-58"><code class="status">[]</code> Live on Mmm: a round trip Telegram → Rex → Telegram on one session (the bridge log shows rex_opened then rex_returned with the same session id).</li>
+      </ul>
+      <div class="loop">🔁 <strong>Do not exit this phase until every box above is checked.</strong> If any command fails, fix the cause and re-run — loop until all pass.</div>
+    </div>
+  </section>
+
+  <section id="validation">
+    <h2>Validation Commands</h2>
+    <p>Execute these commands to validate the entire plan is complete:</p>
+    <ul class="checklist">
+      <li data-isc="ISC-59"><code class="status">[]</code> <code>bun test LifeOS/install/LIFEOS/RELAY LifeOS/install/hooks</code> — every bridge and guard test passes on the finished branch.</li>
+      <li data-isc="ISC-60"><code class="status">[]</code> <code>bun ~/.claude/skills/_BLUEPRINT/Tools/IsaSync.ts ~/Projects/RelayFork/specs/relay-plus-threads.html --lint</code> — the plan pair is clean.</li>
+      <li data-isc="ISC-61"><code class="status">[]</code> <strong>Anti:</strong> nothing on the pushed branch carries the tailnet hostname or a 100.x tailnet address — <code>git grep -nE 'tail[0-9a-f]{5,}\.ts\.net|\b100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+' origin/relay-plus-threads</code> finds nothing.</li>
+      <li data-isc="ISC-62"><code class="status">[]</code> <strong>Anti:</strong> no voice-engine replacement and no change to the catch-all "couldn't make out" text — <code>git diff relay-plus...relay-plus-threads -- LifeOS/install/LIFEOS/RELAY/bridge/voice.ts</code> is empty.</li>
+      <li data-isc="ISC-63"><code class="status">[]</code> <strong>Anti:</strong> none of the Maybe items (spin-off, archiving, <code>/fork</code>) is built without Jay's go — <code>rg -n 'createForumTopic|closeForumTopic|fork-session' LifeOS/install/LIFEOS/RELAY/bridge</code> finds nothing unless the ISA records his go.</li>
+      <li data-isc="ISC-64"><code class="status">[]</code> <strong>Anti:</strong> no secret reaches the public branch — <code>gitleaks git --log-opts="relay-plus..relay-plus-threads" .</code> reports no leaks.</li>
+    </ul>
+    <div class="loop">🔁 <strong>The plan is not complete until every box is checked and every command passes. If for some reason a step is not possible to complete, mark it with [f] and move on if possible.</strong></div>
+  </section>
+
+  <section id="maybe">
+    <h2>Maybe: explained, not planned</h2>
+    <p>Jay wants to understand these better before deciding. None of them has a phase or criteria; each would become its own amendment if he says go. All three need Phase 1 first.</p>
+
+    <div class="maybe">
+      <h3>T7. "Spin this off" into a new topic</h3>
+      <p><strong>What it would do:</strong> start a new topic from one message. The bridge calls <code>createForumTopic</code> (bots can do this in private chats since Bot API 9.4), names the topic from the message, and posts the message as the new topic's first line. The new topic gets a fresh session that knows only that message (plus, optionally, a one-paragraph summary of where it came from).</p>
+      <p><strong>Cost and risk:</strong> small once Phase 1 exists. A button under every bot message clutters the chat; a <code>/spin</code> command sent as a reply to the message does the same without clutter.</p>
+      <p><strong>My take:</strong> worth it, as the reply command rather than a button on every message.</p>
+    </div>
+
+    <div class="maybe">
+      <h3>T12. Archiving quiet topics</h3>
+      <p><strong>What it would do:</strong> after a topic has been quiet for a set time (say 7 days), add a 🗄️ label and post a one-line summary of where it got to. Writing in it brings it straight back. Nothing is deleted: the chat history stays in Telegram and the session files and written memory stay on the Mac. Telegram's own "close topic" is deliberately not used, because a closed topic needs reopening before Jay can write in it.</p>
+      <p><strong>Cost and risk:</strong> cheap once labels exist (Phase 2). The summary costs one small model call per archived topic.</p>
+      <p><strong>My take:</strong> little value until there are a dozen topics; revisit after a few weeks of use.</p>
+    </div>
+
+    <div class="maybe">
+      <h3><code>/fork</code>: branch a topic</h3>
+      <p><strong>What it would do:</strong> make a new topic that starts from a full copy of this topic's session (<code>claude --resume &lt;id&gt; --fork-session</code>), so both carry on separately from the same point. Unlike a spin-off, the fork keeps the whole context, which suits "try it both ways".</p>
+      <p><strong>Cost and risk:</strong> the fork starts as full as its parent, so the context warning (T13) fires sooner. Holds are not copied: a fork starts with none.</p>
+      <p><strong>My take:</strong> useful but rare. Build it after T7 if Jay finds himself wanting it.</p>
+    </div>
+  </section>
+
+  <section id="questionables">
+    <h2>Questionables</h2>
+    <figure>
+      <!-- {{QUESTIONABLES_IMAGE: a topic rename dropping a service line into the chat, with three alternative paths}} -->
+      <figcaption>The biggest unknown: what each rename costs in chat noise.</figcaption>
+    </figure>
+    <details>
+      <summary>Q1. Topics in the private bot chat, or a forum group?</summary>
+      <p class="qa-answer"><strong>Recommendation: the private chat in threaded mode.</strong> It is what Jay described, it keeps PR 3160's direct-chat rules (no group admission checks), and the bot is the only other party. If the spike finds <code>editForumTopic</code> or <code>message_thread_id</code> don't work there, the fallback is a two-member forum group, which brings in the group admission check in <code>telegram.ts</code>.</p>
+    </details>
+    <details>
+      <summary>Q2. What if every rename drops a "topic renamed" line into the chat?</summary>
+      <p class="qa-answer">Decided after the spike, before label code (ISC-29). Options: (a) accept the lines; (b) show the status in the topic's icon instead of its name, from Telegram's fixed set of topic icons (only if icon changes are quieter, which the spike also checks); (c) label only ✅, ❓ and ⚠️, which change less often, and drop ⏳ and 💤. <strong>Recommendation:</strong> (b) if it is quiet, otherwise (c).</p>
+    </details>
+    <details>
+      <summary>Q3. Does the PIN unlock stay per person while holds go per topic?</summary>
+      <p class="qa-answer"><strong>Recommendation: yes.</strong> The unlock proves it is Jay; a hold is about one action in one conversation. Unlocking once on the phone covers every topic, while each held action is approved only in its own topic. Recorded as a proposed decision in the ISA until Jay confirms.</p>
+    </details>
+    <details>
+      <summary>Q4. Where does "share of the Max plan" come from?</summary>
+      <p class="qa-answer">The run reports its own cost and tokens, but nothing in a headless run reports how much of the plan's weekly allowance is used. If LifeOS's status line already has a reliable reader for that, <code>/status</code> uses it; otherwise the line says "not available" rather than guessing (ISC-45).</p>
+    </details>
+    <details>
+      <summary>Q5. The Mini App behind the menu button</summary>
+      <p class="qa-answer">A Mini App is a web page Telegram opens inside the chat. The phone has to reach it over the internet, so it needs a public, password-protected address through a Cloudflare tunnel. That is a new public exposure, which is Jay's call. <strong>Recommendation:</strong> ship <code>/status</code> now; treat the Mini App as a separate later decision.</p>
+    </details>
+    <details>
+      <summary>Q6. Which folders may a topic work in?</summary>
+      <p class="qa-answer"><strong>Recommendation:</strong> anything under <code>~/Projects</code>, plus extra roots listed in the bridge config. Never the bridge's own state folder or <code>~/.claude</code> itself. The check resolves symlinks first.</p>
+    </details>
+    <details>
+      <summary>Q7. "Bring it back" while Claude in Rex is in the middle of a turn</summary>
+      <p class="qa-answer"><strong>Recommendation:</strong> the bridge asks "Rex is still working: wait, or stop it?" and waits by default. Closing the tab mid-turn would lose that turn's work.</p>
+    </details>
+    <details>
+      <summary>Q8. T8 is missing from the ideas list</summary>
+      <p class="qa-answer">The ideas list jumps from T7 to T9. The plan treats T8 as dropped. If it was something Jay still wants, it becomes an amendment.</p>
+    </details>
+    <details>
+      <summary>Q9. Where the plan files live</summary>
+      <p class="qa-answer">The working copy is <code>~/Projects/RelayFork/specs/</code>, next to the earlier Relay+ plan, because it keeps the real network addresses. The copy in the repo (<code>RelayPlus/specs/</code> on <code>relay-plus-threads</code>) is a snapshot for the public branch, with those addresses replaced by placeholders, refreshed by copy and scrub.</p>
+    </details>
+  </section>
+
+  <section id="notes">
+    <h2>Notes</h2>
+
+    <h3>Out of scope</h3>
+    <ul>
+      <li>Replacing the ElevenLabs voice: Jay is doing that research elsewhere.</li>
+      <li>The catch-all "couldn't make out" voice-failure text: Jay is fine with it as it is.</li>
+      <li>Yummy and Tasty: as with Relay+, nothing reaches them until they have the newer LifeOS and Jay says go.</li>
+    </ul>
+
+    <h3>The per-topic store (sketch)</h3>
+<pre><code>// bridge/topics.ts — one record per topic, in &lt;RELAY state&gt;/topics.json (0600)
+interface TopicKey { sender: string; chatId: string; threadId?: number }   // no threadId = the plain chat
+interface TopicRecord {
+  baseName: string;            // learned from forum_topic_created/edited, or /name
+  ownTags: string[];           // "/tag 🏠" → ["🏠"], kept ahead of the status
+  status: "idle" | "busy" | "done" | "waiting" | "failed" | "rex";
+  settings: Partial&lt;Pick&lt;ChatSettings, "model" | "effort" | "keepReadyMinutes" | "voice"&gt;&gt;;
+  folder?: string;             // absolute, checked against the allowed roots
+  ttlHours: 6 | 24 | 72 | 168; // how long the same Claude session resumes
+  rex?: { window: string; mac: string; since: string };
+  lastActivity: string;
+  contextWarnedAt?: number;    // the % level already warned about
+}
+
+// thread id: today's id for the plain chat, a topic suffix otherwise
+const threadIdFor = (chatId, isGroup, sender, threadId?) =>
+  isGroup ? `telegram;+;${chatId}` : threadId ? `${TG_SERVICE};-;${sender};t${threadId}` : `${TG_SERVICE};-;${sender}`;
+
+// hold key: same shape the guard reads from the run's environment
+const holdKey = (sender, thread) => sessionKey(sender, thread);   // sender alone for the plain chat</code></pre>
+
+    <h3>Facts this plan relies on (to confirm in the spike)</h3>
+    <ul>
+      <li>Telegram added topics in private chats with bots in Bot API 9.3; bots can create topics there from 9.4. Messages in a topic carry <code>message_thread_id</code>.</li>
+      <li><code>message_reaction</code> updates carry the chat and message id but no topic, so reactions have to be mapped through the bridge's own record.</li>
+      <li>Renaming a topic posts a <code>forum_topic_edited</code> service message in forum groups; whether the same happens in private chats is ISC-4.</li>
+      <li>Claude Code keeps sessions per working folder, so a resume has to run in the same folder the session started in.</li>
+    </ul>
+
+    <h3>Before Phase 1 can start</h3>
+    <ul>
+      <li>Jay's review of this plan, Phase 1 especially, and his answers to Q1–Q3.</li>
+      <li>Threaded mode switched on for the test bot in BotFather (Jay, or Mai through Telegram Web if it is signed in).</li>
+    </ul>
+
+    <figure>
+      <!-- {{NOTES_IMAGE: the per-topic record as a small card with its fields}} -->
+      <figcaption>Images are placeholders until the OpenAI key used by the image workflow works again.</figcaption>
+    </figure>
+  </section>
+
+  <section id="amendments">
+    <h2>Amendments</h2>
+    <p>No amendments yet.</p>
+  </section>
+
+</main>
+</body>
+</html>
