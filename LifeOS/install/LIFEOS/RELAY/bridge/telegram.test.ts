@@ -3,7 +3,7 @@
  * Every id, token and name here is made up, and every Bot API call goes to a stub: nothing reaches the network.
  */
 import { describe, expect, test } from "bun:test";
-import { asDirect, CONFIRM_BUTTONS, mapUpdate, normalizeReaction, principalOnlyGroup, replyMarkup, scopeClaimsToBot, splitText, TelegramClient, TG_SERVICE, updateSender } from "./telegram.ts";
+import { asDirect, ChatLanes, chatOf, CONFIRM_BUTTONS, DOWNLOAD_TIMEOUT_MS, mapUpdate, normalizeReaction, POLL_BACKOFF_MAX_MS, POLL_CLIENT_TIMEOUT_MS, POLL_TIMEOUT_S, principalOnlyGroup, RATE_LIMIT_MAX_WAIT_MS, replyMarkup, RETRY_BACKOFF_MS, scopeClaimsToBot, SEND_TIMEOUT_MS, splitText, TelegramCallError, TelegramClient, TG_SERVICE, TRANSPORT_RETRIES, updateSender, UPLOAD_TIMEOUT_MS } from "./telegram.ts";
 import { HELD_ACTION_MARK, heldActionLine, principalTier, TELEGRAM_SERVICE } from "./handler.ts";
 import { asksQuestion, tapbackIntent, YESNO_MARK } from "./tapback.ts";
 import { principalThreadIds, resolvePrincipalThread } from "./thread.ts";
@@ -312,57 +312,239 @@ describe("the setup helper", () => {
   });
 });
 
-describe("Relay+ transport retry (lost replies on a test Mac, 2026-12-05)", () => {
+describe("Relay+ transport retry (lost replies on a test Mac 2026-12-05; tightened in the 2026-12-13 audit)", () => {
   const ok = () => new Response(JSON.stringify({ ok: true, result: { message_id: 7 } }), { headers: { "content-type": "application/json" } });
-  const reset = () => Object.assign(new TypeError("ECONNRESET: The socket connection was closed unexpectedly"), { name: "TypeError" });
+  const reset = () => Object.assign(new TypeError("ECONNRESET: The socket connection was closed unexpectedly"), { name: "TypeError", code: "ECONNRESET" });
   function client(failures: number, failWith: () => Error = reset) {
     const seen: { keepalive: unknown }[] = [];
     const logs: { event: string; data?: Record<string, unknown> }[] = [];
+    const waits: number[] = [];
     const fetcher = (async (_url: string, init: RequestInit & { keepalive?: boolean }) => {
       seen.push({ keepalive: init.keepalive });
       if (seen.length <= failures) throw failWith();
       return ok();
     }) as unknown as typeof fetch;
-    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher, log: (event, data) => logs.push({ event, ...(data ? { data } : {}) }) });
-    return { tg, seen, logs };
+    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher, sleep: async (ms) => { waits.push(ms); }, log: (event, data) => logs.push({ event, ...(data ? { data } : {}) }) });
+    return { tg, seen, logs, waits };
   }
 
-  test("a send that fails in transport is retried on a fresh connection and delivered", async () => {
-    const { tg, seen, logs } = client(1);
+  test("the timing rules: a few seconds a text, one retry after half a second, uploads and downloads longer", () => {
+    expect(SEND_TIMEOUT_MS).toBeLessThanOrEqual(5_000);
+    expect(TRANSPORT_RETRIES).toBe(1);
+    expect(RETRY_BACKOFF_MS).toBe(500);
+    expect(UPLOAD_TIMEOUT_MS).toBeGreaterThan(SEND_TIMEOUT_MS);
+    expect(DOWNLOAD_TIMEOUT_MS).toBeGreaterThan(SEND_TIMEOUT_MS);
+    expect(POLL_CLIENT_TIMEOUT_MS).toBeGreaterThan(POLL_TIMEOUT_S * 1000);
+  });
+
+  test("a reset send is retried once on a fresh connection after 500 ms, logged with its cause and as a possible duplicate", async () => {
+    const { tg, seen, logs, waits } = client(1);
     expect(await tg.call<{ message_id: number }>("sendMessage", { chat_id: 1, text: "hi" })).toEqual({ message_id: 7 });
     expect(seen).toEqual([{ keepalive: false }, { keepalive: false }]);
-    expect(logs.map((l) => l.event)).toEqual(["telegram_retry"]);
+    expect(waits).toEqual([500]);
+    expect(logs.map((l) => l.event)).toEqual(["telegram_retry", "telegram_retry_ok"]);
+    expect(logs[0]!.data).toMatchObject({ method: "sendMessage", kind: "reset", code: "ECONNRESET", attempt: 1, possibleDuplicate: true });
+    expect(logs[1]!.data).toEqual({ method: "sendMessage", attempts: 2 });
   });
 
   test("a timeout is retried too, and the log never carries the token", async () => {
-    const { tg, logs } = client(2, () => Object.assign(new Error("timed out calling https://api.telegram.org/bot123456:TEST-made-up-token/sendMessage"), { name: "TimeoutError" }));
+    const { tg, logs } = client(1, () => Object.assign(new Error("timed out calling https://api.telegram.org/bot123456:TEST-made-up-token/sendMessage"), { name: "TimeoutError" }));
     await tg.call("sendMessage", { chat_id: 1, text: "hi" });
-    expect(logs).toHaveLength(2);
+    expect(logs[0]!.data).toMatchObject({ kind: "timeout" });
     expect(JSON.stringify(logs)).not.toContain("TEST-made-up-token");
   });
 
-  test("after the retries run out the error is thrown; getUpdates is never retried here", async () => {
+  test("DNS and refused connections are named as such, and a non-send retry is never flagged as a possible duplicate", async () => {
+    const dns = client(1, () => Object.assign(new TypeError("getaddrinfo ENOTFOUND api.telegram.org"), { code: "ENOTFOUND" }));
+    await dns.tg.call("editMessageText", { chat_id: 1, message_id: 1, text: "x" });
+    expect(dns.logs[0]!.data).toMatchObject({ kind: "dns", code: "ENOTFOUND" });
+    expect(dns.logs[0]!.data?.possibleDuplicate).toBeUndefined();
+    const refused = client(1, () => Object.assign(new TypeError("ECONNREFUSED: Unable to connect"), { code: "ECONNREFUSED" }));
+    await refused.tg.call("sendMessage", { chat_id: 1, text: "x" });
+    expect(refused.logs[0]!.data).toMatchObject({ kind: "connect" });
+  });
+
+  test("after the one retry the error is thrown and logged once with its cause; getUpdates is never retried here", async () => {
     const send = client(5);
-    await expect(send.tg.call("sendMessage", { chat_id: 1, text: "hi" })).rejects.toThrow("ECONNRESET");
-    expect(send.seen).toHaveLength(3);
+    const err = await send.tg.call("sendMessage", { chat_id: 1, text: "hi" }).catch((e: TelegramCallError) => e);
+    expect(err).toBeInstanceOf(TelegramCallError);
+    expect(err).toMatchObject({ kind: "reset", code: "ECONNRESET" });
+    expect(String((err as TelegramCallError).message)).toContain("ECONNRESET");
+    expect(send.seen).toHaveLength(2);
+    expect(send.logs.map((l) => l.event)).toEqual(["telegram_retry", "telegram_call_failed"]);
+    expect(send.logs[1]!.data).toMatchObject({ method: "sendMessage", kind: "reset", attempts: 2 });
     const poll = client(5);
     await expect(poll.tg.call("getUpdates", { timeout: 0 })).rejects.toThrow("ECONNRESET");
     expect(poll.seen).toHaveLength(1);
+    expect(poll.logs).toHaveLength(0); // the poll loop logs its own failures
   });
 
-  test("typing gets one short attempt, never a retry, and never throws", async () => {
+  test("typing gets one short attempt, never a retry, never throws, and its failure is logged", async () => {
     const { tg, seen, logs } = client(5);
     await expect(tg.typing("1", "start")).resolves.toBeUndefined();
     expect(seen).toEqual([{ keepalive: false }]);
-    expect(logs).toHaveLength(0);
+    expect(logs.map((l) => l.event)).toEqual(["telegram_call_failed"]);
   });
 
-  test("a Telegram refusal (ok:false) is not retried", async () => {
+  test("a Telegram refusal (4xx) is not retried, and is logged as telegram_refused with its status", async () => {
     let calls = 0;
-    const fetcher = (async () => { calls++; return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: chat not found" })); }) as unknown as typeof fetch;
-    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher });
+    const logs: { event: string; data?: Record<string, unknown> }[] = [];
+    const fetcher = (async () => { calls++; return new Response(JSON.stringify({ ok: false, error_code: 400, description: "Bad Request: chat not found" }), { status: 400 }); }) as unknown as typeof fetch;
+    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher, log: (event, data) => logs.push({ event, ...(data ? { data } : {}) }) });
     await expect(tg.call("sendMessage", { chat_id: 1, text: "hi" })).rejects.toThrow("chat not found");
     expect(calls).toBe(1);
+    expect(logs).toEqual([{ event: "telegram_refused", data: expect.objectContaining({ method: "sendMessage", kind: "refused", status: 400, attempts: 1 }) }]);
+  });
+
+  /** A fetcher that answers each attempt from a script of HTTP replies. */
+  function scripted(replies: (() => Response)[]) {
+    let i = 0;
+    const logs: { event: string; data?: Record<string, unknown> }[] = [];
+    const waits: number[] = [];
+    const fetcher = (async () => replies[Math.min(i++, replies.length - 1)]!()) as unknown as typeof fetch;
+    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher, sleep: async (ms) => { waits.push(ms); }, log: (event, data) => logs.push({ event, ...(data ? { data } : {}) }) });
+    return { tg, logs, waits, count: () => i };
+  }
+  const tooMany = (s: number) => () => new Response(JSON.stringify({ ok: false, error_code: 429, description: `Too Many Requests: retry after ${s}`, parameters: { retry_after: s } }), { status: 429 });
+  const badGateway = () => new Response("<html>502 Bad Gateway</html>", { status: 502 });
+
+  test("a 429 waits Telegram's retry_after, then sends once more", async () => {
+    const s = scripted([tooMany(3), ok]);
+    expect(await s.tg.call<{ message_id: number }>("sendMessage", { chat_id: 1, text: "hi" })).toEqual({ message_id: 7 });
+    expect(s.waits).toEqual([3000]);
+    expect(s.logs[0]).toMatchObject({ event: "telegram_retry", data: { kind: "rate_limited", status: 429, waitMs: 3000 } });
+    expect(s.logs[0]!.data?.possibleDuplicate).toBeUndefined(); // Telegram answered: it did not post the first one
+  });
+
+  test("a 429 asking for longer than the cap is not waited out here: it is thrown with Telegram's wait in it", async () => {
+    const s = scripted([tooMany(120), ok]);
+    const err = await s.tg.call("sendMessage", { chat_id: 1, text: "hi" }).catch((e: TelegramCallError) => e);
+    expect(err).toMatchObject({ kind: "rate_limited", status: 429, retryAfter: 120 });
+    expect(String((err as TelegramCallError).message)).toMatch(/429 Too Many Requests: retry after 120/); // stream.ts reads this
+    expect(s.count()).toBe(1);
+    expect(120_000).toBeGreaterThan(RATE_LIMIT_MAX_WAIT_MS);
+  });
+
+  test("a 5xx (even an HTML one) is retried once after a short wait, then thrown as a server error", async () => {
+    const once = scripted([badGateway, ok]);
+    expect(await once.tg.call<{ message_id: number }>("sendMessage", { chat_id: 1, text: "hi" })).toEqual({ message_id: 7 });
+    expect(once.logs[0]).toMatchObject({ event: "telegram_retry", data: { kind: "server", status: 502 } });
+    const always = scripted([badGateway]);
+    await expect(always.tg.call("sendMessage", { chat_id: 1, text: "hi" })).rejects.toThrow("telegram sendMessage: 502 HTTP 502");
+    expect(always.count()).toBe(2);
+  });
+
+  test("a hung connection is cut off by the per-attempt timeout and retried on a fresh one", async () => {
+    let attempt = 0;
+    const fetcher = ((_url: string, init: RequestInit) => {
+      attempt++;
+      if (attempt === 1) return new Promise((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
+      return Promise.resolve(ok());
+    }) as unknown as typeof fetch;
+    const logs: { event: string; data?: Record<string, unknown> }[] = [];
+    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher, sleep: async () => {}, log: (event, data) => logs.push({ event, ...(data ? { data } : {}) }) });
+    const t0 = Date.now();
+    expect(await tg.call<{ message_id: number }>("sendMessage", { chat_id: 1, text: "hi" }, { timeoutMs: 150 })).toEqual({ message_id: 7 });
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(logs[0]!.data).toMatchObject({ kind: "timeout", possibleDuplicate: true });
+  });
+
+  test("a reply whose body stops halfway times out and is retried, not reported as a Telegram refusal", async () => {
+    let attempt = 0;
+    const fetcher = ((_url: string, init: RequestInit) => {
+      attempt++;
+      if (attempt > 1) return Promise.resolve(ok());
+      const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"ok":')); init.signal!.addEventListener("abort", () => c.error(init.signal!.reason)); } });
+      return Promise.resolve(new Response(body));
+    }) as unknown as typeof fetch;
+    const logs: { event: string; data?: Record<string, unknown> }[] = [];
+    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher, sleep: async () => {}, log: (event, data) => logs.push({ event, ...(data ? { data } : {}) }) });
+    expect(await tg.call<{ message_id: number }>("sendMessage", { chat_id: 1, text: "hi" }, { timeoutMs: 150 })).toEqual({ message_id: 7 });
+    expect(logs[0]!.data).toMatchObject({ kind: "timeout" });
+  });
+
+  test("a voice upload is retried once with a fresh body; a file download is retried once on a fresh connection", async () => {
+    const seen: { url: string; keepalive: unknown; hasFile: boolean }[] = [];
+    const fetcher = (async (url: string, init: RequestInit & { keepalive?: boolean } = {}) => {
+      const hasFile = init.body instanceof FormData && init.body.get("voice") instanceof Blob;
+      seen.push({ url: url.replace(/bot[^/]+/, "bot"), keepalive: init.keepalive, hasFile });
+      if (seen.length === 1 || seen.length === 4) throw reset();
+      if (url.includes("/getFile")) return new Response(JSON.stringify({ ok: true, result: { file_path: "voice/a.oga", file_size: 3 } }));
+      if (url.includes("/file/")) return new Response(new Uint8Array([1, 2, 3]));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 9, date: 1 } }));
+    }) as unknown as typeof fetch;
+    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher, sleep: async () => {} });
+    expect((await tg.sendFile("sendVoice", "1", new Uint8Array(4), "v.mp3", "audio/mpeg")).id).toBe("1:9");
+    expect(seen.slice(0, 2).map((s) => s.hasFile)).toEqual([true, true]);
+    expect(Array.from(await tg.download("f"))).toEqual([1, 2, 3]);
+    const files = seen.filter((s) => s.url.includes("/file/"));
+    expect(files).toHaveLength(2);
+    expect(files.every((s) => s.keepalive === false)).toBe(true);
+  });
+});
+
+describe("the poll loop (2026-12-13 audit)", () => {
+  test("it recovers by itself from a hung poll, a reset, a 502 and a 429, logging each cause and the recovery", async () => {
+    const { FakeTelegram, FAKE_TOKEN } = await import("./testing/FakeTelegram.ts");
+    const fake = new FakeTelegram().start();
+    try {
+      const logs: { event: string; data?: Record<string, unknown> }[] = [];
+      const waits: number[] = [];
+      const fetcher = fake.fetcher();
+      // A hung poll is cut off by its client timeout (shortened here; it is 65 s against Telegram's 50).
+      const shortPoll = ((url: string, init: RequestInit) => fetcher(url, url.endsWith("/getUpdates") ? { ...init, signal: AbortSignal.any([init.signal!, AbortSignal.timeout(200)]) } : init)) as typeof fetch;
+      const tg = new TelegramClient({ token: FAKE_TOKEN, fetch: shortPoll, sleep: async (ms) => { waits.push(ms); }, log: (event, data) => logs.push({ event, ...(data ? { data } : {}) }) });
+      fake.hangPolls = 1; fake.resetPolls = 1; fake.failPolls = 1;
+      fake.userSays(777, "still here?");
+      const it = tg.updates(() => { throw new Error("conflict"); })[Symbol.asyncIterator]();
+      const first = (await it.next()).value;
+      expect(first.message.text).toBe("still here?");
+      const errors = logs.filter((l) => l.event === "telegram_poll_error").map((l) => l.data?.kind);
+      expect(errors.sort()).toEqual(["reset", "server", "timeout"]);
+      expect(waits).toEqual([1000, 2000, 4000]);
+      expect(logs.find((l) => l.event === "telegram_poll_recovered")?.data).toMatchObject({ failures: 3 });
+    } finally { await fake.stop(); }
+  });
+
+  test("the backoff stops growing at 10 s, and a 429 on the poll waits Telegram's retry_after", async () => {
+    let n = 0;
+    const waits: number[] = [];
+    const fetcher = (async () => {
+      n++;
+      if (n === 1) return new Response(JSON.stringify({ ok: false, error_code: 429, description: "Too Many Requests: retry after 7", parameters: { retry_after: 7 } }), { status: 429 });
+      if (n <= 8) throw Object.assign(new TypeError("ECONNRESET"), { code: "ECONNRESET" });
+      return new Response(JSON.stringify({ ok: true, result: [{ update_id: 1, message: { text: "x" } }] }));
+    }) as unknown as typeof fetch;
+    const tg = new TelegramClient({ token: "123456:TEST-made-up-token", fetch: fetcher, sleep: async (ms) => { waits.push(ms); } });
+    await tg.updates()[Symbol.asyncIterator]().next();
+    expect(waits).toEqual([7000, 2000, 4000, 8000, 10_000, 10_000, 10_000, 10_000]);
+    expect(Math.max(...waits.slice(1))).toBe(POLL_BACKOFF_MAX_MS);
+  });
+});
+
+describe("chat lanes: the poll loop never waits on a Telegram call (2026-12-13 audit)", () => {
+  test("one chat's jobs run in order; a stuck job in one chat holds up no other chat; a failing job is reported and the lane goes on", async () => {
+    const errors: unknown[] = [];
+    const lanes = new ChatLanes((e) => errors.push(e));
+    const done: string[] = [];
+    let release!: () => void;
+    const stuck = new Promise<void>((r) => { release = r; });
+    lanes.run("A", async () => { await stuck; done.push("A1"); });
+    lanes.run("A", async () => { done.push("A2"); });
+    lanes.run("B", async () => { throw new Error("boom"); });
+    await lanes.run("B", async () => { done.push("B2"); });
+    expect(done).toEqual(["B2"]);
+    expect(errors.map(String)).toEqual(["Error: boom"]);
+    release();
+    await lanes.run("A", async () => { done.push("A3"); });
+    expect(done).toEqual(["B2", "A1", "A2", "A3"]);
+  });
+
+  test("chatOf names the chat of a text, a tap and a reaction", () => {
+    expect(chatOf({ update_id: 1, message: { chat: { id: 5 } } })).toBe("5");
+    expect(chatOf({ update_id: 2, callback_query: { message: { chat: { id: -9 } } } })).toBe("-9");
+    expect(chatOf({ update_id: 3, message_reaction: { chat: { id: 6 } } })).toBe("6");
+    expect(chatOf({ update_id: 4 })).toBe("-");
   });
 });
 

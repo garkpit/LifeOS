@@ -73,27 +73,45 @@ test("a text round-trips through FakeTelegram, TelegramClient and a warm fake-cl
   expect(calls.every((c) => c.hasApiKey === false && c.texting === `tg:${USER}` && c.model === "opus")).toBe(true);
 });
 
-test("FakeTelegram serves voice downloads, can fail one, and refuses non-Telegram URLs", async () => {
-  const client = new TelegramClient({ token: FAKE_TOKEN, fetch: fake.fetcher() });
+test("FakeTelegram serves voice downloads, can fail them, and refuses non-Telegram URLs; one failed download is retried", async () => {
+  const client = new TelegramClient({ token: FAKE_TOKEN, fetch: fake.fetcher(), sleep: async () => {} });
   fake.userSendsVoice(USER, new Uint8Array([0x4f, 0x67, 0x67, 0x53, 1, 2, 3]));
   let fileId = "";
   for await (const u of client.updates()) { fileId = u.message.voice.file_id; break; }
   fake.failDownloads = 1;
-  await expect(client.download(fileId)).rejects.toThrow();
+  expect(Array.from(await client.download(fileId)).slice(0, 4)).toEqual([0x4f, 0x67, 0x67, 0x53]); // reset, then a fresh retry
+  fake.failDownloads = 2;
+  await expect(client.download(fileId)).rejects.toThrow(/reset/);
   expect(Array.from(await client.download(fileId)).slice(0, 4)).toEqual([0x4f, 0x67, 0x67, 0x53]);
   expect(() => fake.fetcher()("https://example.com/")).toThrow(/non-Telegram/);
 });
 
-test("FakeTelegram answers 429 with retry_after, records edits, deletes and files", async () => {
-  const client = new TelegramClient({ token: FAKE_TOKEN, fetch: fake.fetcher() });
+test("FakeTelegram answers 429 with retry_after (the client waits it out), records edits, deletes and files", async () => {
+  const waits: number[] = [];
+  const client = new TelegramClient({ token: FAKE_TOKEN, fetch: fake.fetcher(), sleep: async (ms) => { waits.push(ms); } });
   const { id } = await client.sendText(String(USER), "first", false);
   const messageId = Number(id.split(":")[1]);
   fake.rateLimit = { count: 1, retryAfter: 2 };
-  await expect(client.call("editMessageText", { chat_id: USER, message_id: messageId, text: "second" })).rejects.toThrow(/429/);
   await client.call("editMessageText", { chat_id: USER, message_id: messageId, text: "second" });
+  expect(waits).toEqual([2000]);
   await client.call("deleteMessage", { chat_id: USER, message_id: messageId });
   await client.sendFile("sendVoice", String(USER), new Uint8Array(2048), "reply.ogg", "audio/ogg");
   expect(fake.edits.map((e) => e.text)).toEqual(["second"]);
   expect(fake.deleted).toEqual([messageId]);
   expect(fake.files[0]).toMatchObject({ method: "sendVoice", name: "reply.ogg", bytes: 2048 });
+});
+
+test("over real HTTP: a hung send, a reset and a 502 are each retried once and delivered once (2026-12-13 audit)", async () => {
+  const logs: { event: string; data?: Record<string, unknown> }[] = [];
+  const client = new TelegramClient({ token: FAKE_TOKEN, fetch: fake.fetcher(), sleep: async () => {}, log: (event, data) => logs.push({ event, ...(data ? { data } : {}) }) });
+  const send = (text: string) => client.call("sendMessage", { chat_id: USER, text }, { timeoutMs: 300 });
+  fake.hangSends = 1;
+  await send("after a hang");
+  fake.resetNext = 1;
+  await send("after a reset");
+  fake.failSends = 1;
+  await send("after a 502");
+  expect(fake.sent.map((m) => m.text)).toEqual(["after a hang", "after a reset", "after a 502"]);
+  expect(logs.filter((l) => l.event === "telegram_retry").map((l) => l.data?.kind)).toEqual(["timeout", "reset", "server"]);
+  expect(logs.filter((l) => l.event === "telegram_retry_ok")).toHaveLength(3);
 });

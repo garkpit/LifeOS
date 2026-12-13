@@ -167,15 +167,17 @@ describe("Telegram: edits, deletes and the final reply (ISC-22, ISC-25, ISC-27)"
     everyMs: 20,
   });
 
-  test("ISC-22: editText and deleteMessage go through call(), and a repeated edit is not an error", async () => {
+  test("ISC-22: editText and deleteMessage go through call(), a repeated edit is not an error, and a 429 is waited out", async () => {
     const { id } = await tg.sendText(chat, "one", false);
     const messageId = Number(id.split(":")[1]);
     await tg.editText(chat, messageId, "two");
     await tg.editText(chat, messageId, "two"); // Telegram: "message is not modified"
     fake.rateLimit = { count: 1, retryAfter: 1 };
-    await expect(tg.editText(chat, messageId, "three")).rejects.toThrow(/429/);
+    await tg.editText(chat, messageId, "three"); // 429, retry after 1 s: call() waits it out and edits once more
+    fake.rateLimit = { count: 1, retryAfter: 600 };
+    await expect(tg.editText(chat, messageId, "four")).rejects.toThrow(/429/); // past the cap: left to stream.ts
     await tg.deleteMessage(chat, messageId);
-    expect(fake.edits.map((e) => e.text)).toEqual(["two"]);
+    expect(fake.edits.map((e) => e.text)).toEqual(["two", "three"]);
     expect(fake.deleted).toEqual([messageId]);
   });
 

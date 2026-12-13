@@ -33,9 +33,19 @@ export class FakeTelegram {
   callbackAnswers = 0;
   /** The next this-many sendMessage calls fail as Telegram does when its own servers are in trouble (502). */
   failSends = 0;
-  /** The next this-many sendMessage calls never answer in time, like a connection that has quietly died. */
+  /** The next this-many sendMessage calls never answer (until the client gives up), like a connection that has quietly died. */
   hangSends = 0;
-  /** The next this-many sendMessage/editMessageText calls get 429 with this retry_after (seconds). */
+  /** The next this-many getUpdates polls never answer, fail with 502, or fail at the connection (reset). */
+  hangPolls = 0;
+  failPolls = 0;
+  resetPolls = 0;
+  /** The next this-many Bot API calls other than getUpdates fail at the connection (reset), before Telegram sees them. */
+  resetNext = 0;
+  /** The next this-many file downloads never answer. */
+  hangDownloads = 0;
+  /** Every Bot API call this fake answered, by method, in order (getUpdates left out). */
+  readonly calls: string[] = [];
+  /** The next this-many sendMessage/editMessageText/setMessageReaction calls get 429 with this retry_after (seconds). */
   rateLimit = { count: 0, retryAfter: 1 };
   /** The next this-many file downloads fail at the connection, as the 5 Dec test's voice notes did. */
   failDownloads = 0;
@@ -63,10 +73,11 @@ export class FakeTelegram {
   fetcher(): (input: string, init?: RequestInit) => Promise<Response> {
     return (input, init) => {
       if (!input.startsWith("https://api.telegram.org/")) throw new Error(`FakeTelegram refused a non-Telegram URL in a test`);
-      if (this.failDownloads > 0 && input.startsWith("https://api.telegram.org/file/")) {
-        this.failDownloads--;
-        return Promise.reject(Object.assign(new TypeError("fetch failed"), { code: "ECONNRESET" }));
-      }
+      const reset = () => Promise.reject(Object.assign(new TypeError("ECONNRESET: The socket connection was closed unexpectedly"), { code: "ECONNRESET" }));
+      const isFile = input.startsWith("https://api.telegram.org/file/");
+      if (this.failDownloads > 0 && isFile) { this.failDownloads--; return reset(); }
+      if (!isFile && input.endsWith("/getUpdates")) { if (this.resetPolls > 0) { this.resetPolls--; return reset(); } }
+      else if (!isFile && this.resetNext > 0) { this.resetNext--; return reset(); }
       return fetch(input.replace("https://api.telegram.org", this.apiRoot), init);
     };
   }
@@ -112,7 +123,10 @@ export class FakeTelegram {
   private async handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const fileMatch = /^\/file\/bot([^/]+)\/(.+)$/.exec(url.pathname);
+    // Waits until the client gives up on the request (its timeout aborts it), as a dead connection does.
+    const hang = () => new Promise<Response>((resolve) => req.signal.addEventListener("abort", () => resolve(new Response(null, { status: 499 }))));
     if (fileMatch) {
+      if (this.hangDownloads > 0) { this.hangDownloads--; return hang(); }
       if (decodeURIComponent(fileMatch[1]!) !== this.token) return new Response("Unauthorized", { status: 401 });
       const bytes = this.files_.get(decodeURIComponent(fileMatch[2]!).replace(/^voice\//, "").replace(/\.oga$/, ""));
       return bytes ? new Response(bytes) : new Response("Not Found", { status: 404 });
@@ -123,6 +137,7 @@ export class FakeTelegram {
     if (!m) return fail(404, "Not Found");
     if (this.rejectToken || decodeURIComponent(m[1]!) !== this.token) return fail(401, "Unauthorized");
     const method = m[2]!;
+    if (method !== "getUpdates") this.calls.push(method);
     const isForm = (req.headers.get("content-type") ?? "").startsWith("multipart/form-data");
     const form = isForm ? await req.formData() : undefined;
     const body = (!isForm && req.method === "POST" ? await req.json().catch(() => ({})) : {}) as Record<string, unknown>;
@@ -140,13 +155,15 @@ export class FakeTelegram {
         return ok(true);
       case "getUpdates": {
         this.polls++;
+        if (this.hangPolls > 0) { this.hangPolls--; return hang(); }
+        if (this.failPolls > 0) { this.failPolls--; return fail(502, "Bad Gateway"); }
         const offset = typeof body.offset === "number" ? body.offset : 0;
         this.updates = this.updates.filter((u) => (u as { update_id: number }).update_id >= offset);
         if (this.updates.length === 0) await Bun.sleep(25);
         return ok(this.updates);
       }
       case "sendMessage": {
-        if (this.hangSends > 0) { this.hangSends--; await Bun.sleep(3_000); return fail(504, "Gateway Timeout"); }
+        if (this.hangSends > 0) { this.hangSends--; return hang(); }
         if (this.failSends > 0) { this.failSends--; return fail(502, "Bad Gateway"); }
         const rl = limited(); if (rl) return rl;
         const reply = (body.reply_parameters as { message_id?: number } | undefined)?.message_id ?? null;
@@ -184,9 +201,11 @@ export class FakeTelegram {
         if (!bytes) return fail(400, "Bad Request: invalid file_id");
         return ok({ file_id: id, file_unique_id: id, file_size: bytes.byteLength, file_path: `voice/${id}.oga` });
       }
-      case "setMessageReaction":
+      case "setMessageReaction": {
+        const rl = limited(); if (rl) return rl;
         this.reactions.push({ message_id: Number(body.message_id), emoji: String((body.reaction as { emoji?: string }[] | undefined)?.[0]?.emoji ?? "") });
         return ok(true);
+      }
       case "answerCallbackQuery":
         this.callbackAnswers++;
         return ok(true);

@@ -49,7 +49,7 @@ import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, redactSecrets, res
 import { inferenceSummarizer } from "./compactor.ts";
 import { exitWhenOrphaned } from "./orphan.ts";
 import { relaySend } from "./send.ts";
-import { asDirect, mapUpdate, principalOnlyGroup, replyMarkup, scopeClaimsToBot, textPieces, TELEGRAM_TOKEN_ENV, TelegramClient, TG_HANDLE, updateSender, type Mapped } from "./telegram.ts";
+import { ACK_TIMEOUT_MS, asDirect, ChatLanes, chatOf, mapUpdate, principalOnlyGroup, replyMarkup, scopeClaimsToBot, textPieces, TELEGRAM_TOKEN_ENV, TelegramClient, TG_HANDLE, updateSender, type Mapped } from "./telegram.ts";
 
 /** Relay F31: the principal's own number (or, on Telegram, their tg: handle), where a reply from someone {{DA_NAME}} texted is forwarded. */
 function ownNumber(): string | undefined { return cfg.allowFrom.find(n => /^\+\d{8,15}$/.test(n)) ?? (transport === "telegram" ? cfg.allowFrom.find(n => TG_HANDLE.test(n)) : undefined); }
@@ -286,8 +286,9 @@ if (transport === "telegram") {
     const rest = album.items.filter(i => i !== lead);
     const merged: Mapped = { ...lead, message: { ...lead.message, content: { ...contentOf(lead), more: rest.map(contentOf) } } };
     log("telegram_album", { count: album.items.length });
-    void handleTgItem(merged).catch(e => log("loop_error", { error: String(e).slice(0, 500) }));
+    lanes.run(merged.space.chatId, () => handleTgItem(merged));
   };
+  const lanes = new ChatLanes((error) => log("loop_error", { error: String(error).slice(0, 500) }));
   const handleTgItem = async (input: Mapped) => {
     let item = input;
     // A group that holds only the principal and this bot is the principal's direct line; any other group stays a
@@ -336,9 +337,11 @@ if (transport === "telegram") {
         await tg.react(message.id, emoji);
       },
       // 👀 on receipt (F8 ISC-78). Bots have no read receipts, so the reaction is the receipt. It stays, as on iMessage.
+      // Relay+ (2026-12-13): one short attempt, no retry. A failure reaches the handler, which logs ack_failed with
+      // the cause; the handler never waits on it before working on the reply.
       ack: async (m) => {
         if (m.id !== message.id || message.id.startsWith("react:")) return undefined;
-        await tg.react(message.id, "👀").catch(() => {});
+        await tg.react(message.id, "👀", { timeoutMs: ACK_TIMEOUT_MS, retries: 0 });
         return undefined;
       },
       sendVoice: async (body) => {
@@ -347,20 +350,24 @@ if (transport === "telegram") {
       },
     });
   };
+  // Relay+ (2026-12-13 audit): the poll loop never waits on a Telegram call. Each update is handled in its chat's
+  // lane: one chat's updates stay in order, and a slow settings menu, button or group check in one chat holds up
+  // neither the next poll nor any other chat. Direct texts are handed to the handler at once, as before.
   for await (const update of tg.updates()) {
-    try {
+    lanes.run(chatOf(update), async () => {
       // Relay+ (ISC-33): /settings, /set, /voice and menu taps are the bridge's own; the assistant never sees them.
-      if (await handleSettingsUpdate(update, { tg, allowFrom: cfg.allowFrom, store: CHAT_SETTINGS, log })) continue;
+      if (await handleSettingsUpdate(update, { tg, allowFrom: cfg.allowFrom, store: CHAT_SETTINGS, log })) return;
       const sender = updateSender(update);
       const cq = update.callback_query;
       if (cq?.id) {
         // Stop the button's spinner. Only the principal's tap takes the buttons off its message; anyone else's tap is
-        // dropped by the handler like any stranger's text, and the buttons stay for the principal.
+        // dropped by the handler like any stranger's text, and the buttons stay for the principal. Neither call is
+        // waited on; call() logs a failure.
         const principal = !!sender && cfg.allowFrom.includes(sender);
         const yes = cq.data === "confirm:yes";
-        await tg.call("answerCallbackQuery", { callback_query_id: cq.id, ...(principal ? { text: yes ? "✅ Yes" : "❌ No" } : {}) }).catch(() => {});
+        void tg.call("answerCallbackQuery", { callback_query_id: cq.id, ...(principal ? { text: yes ? "✅ Yes" : "❌ No" } : {}) }).catch(() => {});
         if (principal && cq.message?.chat?.id && cq.message?.message_id) {
-          await tg.call("editMessageReplyMarkup", { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+          void tg.call("editMessageReplyMarkup", { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
         }
         log("telegram_button", { choice: yes ? "yes" : "no", principal });
       }
@@ -376,9 +383,7 @@ if (transport === "telegram") {
         }
         await handleTgItem(item);
       }
-    } catch (e) {
-      log("loop_error", { error: String(e).slice(0, 500) });
-    }
+    });
   }
 }
 

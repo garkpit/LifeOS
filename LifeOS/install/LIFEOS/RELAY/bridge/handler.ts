@@ -227,6 +227,8 @@ export function groupLine(m: ConversationMessage): object {
   const label = /^([^:\n]{1,80}): /.exec(m.text)?.[1];
   return { ...rest, ...(label ? { speaker: label } : {}) };
 }
+/** Relay+ (2026-12-13): the cause a failure log carries: the error's own words, secrets redacted, kept short. */
+export const errorText = (error: unknown): string => redactSecrets(String((error as Error)?.message ?? error)).slice(0, 160);
 const textOf = (content: any): string => content?.type === "text" ? content.text : content?.type === "markdown" ? content.markdown : "";
 
 /** The production entry point, with transport side effects injected for replays. Callers must NOT await it
@@ -380,7 +382,7 @@ async function handleTurn(space: MessageSpace, message: IncomingMessage, deps: H
   const sender = message.sender?.id ?? "";
   const principalDirect = message.direction === "inbound" && principalTier(message, d.allowFrom, d.serviceRatchet?.seen(sender) ?? false) && !isGroup(space) && !!message.id && !!space.id;
   // Seen, visibly, before anything else happens — even when this text queues behind a running task (ISC-78).
-  const acked = principalDirect && message.content?.type !== "reaction" && d.ack ? d.ack(message).then((undo) => { d.log("acked"); return undo; }, () => { d.log("ack_failed"); return undefined; }) : undefined;
+  const acked = principalDirect && message.content?.type !== "reaction" && d.ack ? d.ack(message).then((undo) => { d.log("acked"); return undo; }, (error) => { d.log("ack_failed", { error: errorText(error) }); return undefined; }) : undefined;
   const release = async () => { const undo = await acked; if (undo) await undo().catch(() => d.log("unack_failed")); };
   d.sweep?.();
   // "stop" cancels the running task now instead of waiting behind it (ISC-80).
@@ -451,7 +453,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       // Tex F22 ISC-348: the record gets the masked copy saved before the crash; the principal gets the reply as written.
       await recordSend(d.store, sender, space.id, `${lead}${pending.recorded ?? pending.text}`, "reply", () => d.send(body, principal), pending.requestId);
       d.store.finishReply(sender, space.id, pending.requestId);
-    } catch { d.log("pending_reply_retry_failed"); }
+    } catch (error) { d.log("pending_reply_retry_failed", { error: errorText(error) }); }
   }
   if (!d.store.claim(sender, space.id, message.id)) {
     d.log("duplicate_inbound");
@@ -563,8 +565,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       // Relay F21 ISC-284: the transcript or file text is what was said, so it goes on the record under the same rule.
       recordEvent("lib:relay", "attachment_text", { turn: message.id, thread: space.id, voice: voiceIn, text: d.safeHistoryText && !d.safeHistoryText(body) ? OMITTED : body });
     }
-    catch {
-      d.log("attachment_failed");
+    catch (error) {
+      d.log("attachment_failed", { error: errorText(error) });
       const audio = content?.type === "voice" || isAudio(content?.mimeType, content?.name);
       await send(audio ? "🎙️ I couldn't make out that voice message. Mind sending it again, or typing it?" : "That attachment didn't come through on my side. Please send it again.");
       d.store.finishReply(sender, space.id, message.id); return;
@@ -600,7 +602,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   const typingRefresh = setInterval(() => { void d.typing("start").catch(() => {}); }, 50_000);
   const progress = new ProgressReporter({
     ...d.progress,
-    send: (text) => { d.log("progress_sent", { n: progress.count }); void send(text, false, "status").catch(() => d.log("progress_send_failed")); },
+    send: (text) => { d.log("progress_sent", { n: progress.count }); void send(text, false, "status").catch((error) => d.log("progress_send_failed", { error: errorText(error) })); },
   }).start();
   const controller = new AbortController();
   const slot: TaskSlot = { controller };
@@ -654,7 +656,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
         await recordSend(d.store, sender, space.id, maskSeenCodes(`[Voice note] ${spoken}`, seenCodes), "reply", () => d.sendVoice!(spoken), message.id);
         d.log("voice_reply_sent", { chars: spoken.length, fullChars: shown.length });
         if (voiceMode === "once") d.voiceOnceUsed?.();
-      } catch { d.log("voice_reply_failed"); }
+      } catch (error) { d.log("voice_reply_failed", { error: errorText(error) }); }
     }
   } finally {
     progress.stop(); clearInterval(typingRefresh); mirror?.finish();
