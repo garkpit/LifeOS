@@ -18,6 +18,10 @@
  *   guarded <cmd>  try a Bash call through the real texting guard (FAKE_CLAUDE_GUARD, run as the CLI runs a
  *                PreToolUse hook): "ran: <cmd>" if it allows, "held: … Run it?" if it holds, and remember the held call
  *   Approved. …  the bridge's continuation after a yes: re-issue the remembered held call, byte for byte
+ *   reply <text> post <text> with the reply tool (Tex F53: tool_use, its tool_result, then the turn's own short note)
+ *   ask          a reply that asks a question the DA could decide itself (Relay F52's ask check)
+ *   machinery    a reply that shows a path and a command (Relay F52 ISC-549's plain-words check)
+ *   Complete the original request: … / Your draft has NOT been sent … — a repair request: "repaired: <kind>"
  *   anything     "new: <text>" on the first turn of a fresh session, otherwise "continuing: <text>"
  * `--resume gone-session` fails the way the CLI does when the session no longer exists.
  */
@@ -42,6 +46,7 @@ const log = (o: Record<string, unknown>) => {
     ...o, args, pid: process.pid, cwd: process.cwd(), model,
     hasApiKey: "ANTHROPIC_API_KEY" in process.env, texting: process.env.LIFEOS_TEXTING_SESSION ?? null,
     guardOwned: process.env.LIFEOS_TEXTING_GUARD_OWNED ?? null, channel: process.env.LIFEOS_NOTIFICATION_CHANNEL ?? null,
+    lane: process.env.LIFEOS_TEXTING_LANE ?? null, call: process.env.LIFEOS_TEXTING_CALL ?? null,
   }) + "\n");
 };
 
@@ -68,6 +73,18 @@ async function turn(reply: string, delayMs = 0, userText?: string): Promise<void
   }
   emit({ type: "assistant", message: { role: "assistant", model, content: [{ type: "text", text: reply }] } });
   emit({ type: "result", subtype: "success", is_error: false, result: reply, duration_ms: Date.now() - started, num_turns: 1, permission_denials: [], total_cost_usd: 0 });
+}
+
+/** Tex F53: one post through the reply tool, the way the CLI streams it, then the turn's own words as a short note. */
+async function replyTurn(text: string, userText: string): Promise<void> {
+  const started = Date.now();
+  const id = `toolu_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  emit({ type: "system", subtype: "init", model, cwd: process.cwd(), tools: ["Read", "Bash", "mcp__tex__reply"] });
+  if (replay) emit({ type: "user", isReplay: true, message: { role: "user", content: userText } });
+  emit({ type: "assistant", message: { role: "assistant", model, content: [{ type: "tool_use", id, name: "mcp__tex__reply", input: { text } }] } });
+  emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "sent" }] } });
+  emit({ type: "assistant", message: { role: "assistant", model, content: [{ type: "text", text: "(posted)" }] } });
+  emit({ type: "result", subtype: "success", is_error: false, result: "(posted)", duration_ms: Date.now() - started, num_turns: 2, permission_denials: [], total_cost_usd: 0 });
 }
 
 /** The held call this process remembers, as a warm run's model does between turns. */
@@ -112,6 +129,12 @@ async function answer(given: string): Promise<void> {
   const guarded = /^guarded (.+)$/s.exec(text);
   if (guarded) return turn(toolCall(guarded[1]!), 0, given);
   if (text.startsWith("Approved.")) return turn(heldCall ? toolCall(heldCall) : "nothing was held", 0, given);
+  const post = /^reply (.+)$/s.exec(text);
+  if (post) return replyTurn(post[1]!.trim(), given);
+  if (text === "ask") return turn("I found two flights. Which one do you prefer, the early one or the late one?", 0, given);
+  if (text === "machinery") return turn("Done. I changed /tmp/relay-fake/app/config.ts and ran `bun test` to check it.", 0, given);
+  if (text.startsWith("Complete the original request:")) return turn("repaired: decided", 0, given);
+  if (text.startsWith("Your draft has NOT been sent")) return turn("repaired: plain words", 0, given);
   const slow = /^slow (\d+)$/.exec(text);
   if (slow) return turn("one two three four five six seven eight", Number(slow[1]), given);
   const reply = text === "long" ? `${"word ".repeat(1200)}\n\n${"more ".repeat(600)}`.trim() : `${resumed || nth > 1 ? "continuing" : "new"}: ${text}`;
