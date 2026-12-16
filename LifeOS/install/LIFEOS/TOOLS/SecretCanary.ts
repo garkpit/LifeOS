@@ -320,7 +320,7 @@ function relayDoor(id: string, history: boolean): Door {
         userTurn: turn.prompt, history: turn.history, record: turn.record, toolContract: session.TOOL_CONTRACT.unlocked,
         memory: null, security: securityProtocolBlock(), sender: RELAY_SENDER,
         // The one-pager is a principal-only section; the synthetic sender is outside allowFrom, so it is absent, as in askDA.
-        cfg: { allowFrom: [] }, ...(model ? { model } : {}), steerable: false, sessionId: randomUUID(),
+        cfg: { allowFrom: [] }, ...(model ? { model } : {}), sessionId: randomUUID(),
       });
       const env = childEnv(process.env, envCanary, {
         ENABLE_TOOL_SEARCH: "auto:100",

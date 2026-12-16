@@ -1,11 +1,11 @@
 ---
 provenance: template
-version: 1.0.3.0
+version: 1.3.0.0
 ---
 
 # RELAY — the text bridge to your own phone
 
-Relay answers your iMessages with the real DA and texts you when something needs you now. The feature is called Tex. It is optional. If you do not want to text your DA, skip this whole page: nothing else in LifeOS needs Relay, and the bridge stays off until you install its service.
+Relay answers your iMessages (or your Telegram messages, for a phone without iMessage) with the real DA and texts you when something needs you now. The feature is called Tex. It is optional. If you do not want to text your DA, skip this whole page: nothing else in LifeOS needs Relay, and the bridge stays off until you install its service.
 
 Two things live here:
 
@@ -20,6 +20,8 @@ The bridge code is in `LIFEOS/RELAY/bridge/` and the Worker it receives texts th
 - An iPhone with iMessage, to text from.
 - A Linq account (linqapp.com). Its **Hobby** plan is free, permanently, for personal use: it gives your DA a **shared** iMessage number that several Linq customers send from, Linq routes each incoming reply to the right account, and it allows up to **20 contacts** (you, plus anyone you let chat with the DA). Linq's paid **Pro** plan gives a dedicated number. Linq's 7-day sandbox number stops working after a week, so don't build on it.
 - A Cloudflare account and the `cf` CLI with `CLOUDFLARE_API_TOKEN` in `~/.claude/.env`, for the small Worker that receives your texts.
+
+Without an iPhone, use Telegram instead of Photon: `LIFEOS/DOCUMENTATION/Setup/Relay.md` § Telegram walks through the bot, your user id and the config. Steps 2 and 3 below apply unchanged, with `tg:<your numeric Telegram user id>` wherever a phone number goes.
 
 ## Set it up
 
@@ -46,9 +48,9 @@ Create `state/` at mode 0700 and `state/bridge-config.json` at mode 0600. `state
 
 | Field | Required | Meaning |
 |-------|----------|---------|
-| `transport` | yes | `"linq"`. Missing or any other value means Photon, the provider the bridge used before Linq, which needs `PHOTON_PROJECT_ID` and `PHOTON_PROJECT_SECRET` in `.env`. `LinqSetup.ts` sets `linq` when the field is missing and no Photon project is configured. |
-| `allowFrom` | yes | Senders the bridge admits, E.164 phone numbers. At least one. Everyone else is dropped before any model runs. |
-| `ownChannels.numbers` | yes | Your own line, exactly one number. Sends to you go here. It never falls back to `allowFrom`, which lists who may text in, not whose line this is. |
+| `transport` | yes | `"linq"` or `"telegram"`. Missing or any other value means Photon, the provider the bridge used before Linq, which needs `PHOTON_PROJECT_ID` and `PHOTON_PROJECT_SECRET` in `.env`. `LinqSetup.ts` sets `linq` when the field is missing and no Photon project is configured. Telegram needs `LIFEOS_RELAY_TELEGRAM_BOT_TOKEN` in `~/.claude/.env` and no Photon secrets. |
+| `allowFrom` | yes | Senders the bridge admits, E.164 phone numbers, or `tg:<numeric user id>` handles on the Telegram transport. At least one. Everyone else is dropped before any model runs. |
+| `ownChannels.numbers` | yes | Your own line, exactly one number (your `tg:` handle on Telegram). Sends to you go here. It never falls back to `allowFrom`, which lists who may text in, not whose line this is. |
 | `ownChannels.emails` | no | iMessage email handles that are also you. |
 | `ownChannels.discordUserIds` | no | Discord user ids that are also you. |
 | `linq` | no | Written by `LinqSetup.ts` in step 4 (`inboxUrl`, `line`). Never edit it by hand. |

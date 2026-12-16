@@ -8,6 +8,8 @@
  *           replies through Linq's REST API (linq.ts). Relay ISA F28.
  *   photon  (default until F28's cutover) Photon Spectrum's gRPC stream through spectrum-ts. ISC-9 guard: refuses
  *           the production project while Hermes' photon plugin is still enabled (single-consumer rule).
+ *   telegram  for a principal without iMessage: one Telegram bot, long-polled with getUpdates (telegram.ts); the
+ *           token is LIFEOS_RELAY_TELEGRAM_BOT_TOKEN in the install .env. A second bridge on the same bot exits.
  */
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,8 +18,10 @@ import { Spectrum, markdown, text, typing } from "spectrum-ts";
 import { imessage } from "spectrum-ts/providers/imessage";
 import * as textLock from "./textlock.ts";
 const textLockArmed = await textLock.armed();
-import { admit, askDA, confirmIsOpen, forgetSession, heldDisplay, ingestAttachment, invariant, loadConfig, loadEnv, log, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
-import type { IncomingMessage, MessageSpace } from "./handler.ts";
+import { CHAT_SETTINGS, replyTimeLine, stampInbound, stampOutbound } from "./session.ts";
+import { handleSettingsUpdate, registerCommands } from "./tg-settings.ts";
+import { admit, askDA, confirmIsOpen, enableWarmRuns, forgetSession, heldDisplay, ingestAttachment, invariant, loadConfig, loadEnv, log, onBackgroundReport, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
+import { HELD_ACTION_MARKS, stripTerminalCodes, type IncomingMessage, type MessageSpace } from "./handler.ts";
 import { auditFact, LinqClient, linqVoiceClient, mapEvent, placeReaction, threadIdFor } from "./linq.ts";
 import { InboxLink } from "./inbox-link.ts";
 import { deliverPendingReplies, InboxPump, restartWhenIdle, KeepEvent } from "./inbox-pump.ts";
@@ -32,7 +36,8 @@ import { principalTimezone } from "../../TOOLS/lib/Timezone.ts";
 import { countBridges, HEALTH_PROMPT, HEALTH_SENDER, startHealthCheck, writeHealthEvent } from "./health.ts";
 import { synthesizeSpeech } from "./voice.ts";
 import { remoteLinks } from "./remote-links.ts";
-import { CONVERSATIONS, ConversationStore } from "./conversation.ts";
+import { ReplyStream, type ReplyStreamLike } from "./stream.ts";
+import { CONVERSATIONS, ConversationStore, recordSend } from "./conversation.ts";
 import { syncContactChannels } from "./contacts-sync.ts";
 import { APP_CALL_SERVICE, GROUP_SENDER, handleMessage, invalidateGroupContext } from "./handler.ts";
 import { closeLostTurns, followGuardLog, useWorkerSinks } from "./record.ts";
@@ -50,7 +55,7 @@ function ringOfSender(handle: string): number {
 import { hydrateConversation, providerClient } from "./provider-context.ts";
 import { remoteClient, sendNativeVoice } from "./voice-send.ts";
 import { HerdrMirror } from "./herdr.ts";
-import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, resolvePrincipalThread } from "./thread.ts";
+import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, redactSecrets, resolvePrincipalThread } from "./thread.ts";
 import { inferenceSummarizer } from "./compactor.ts";
 import { statusWriter } from "./status-line.ts";
 import { exitWhenOrphaned } from "./orphan.ts";
@@ -60,16 +65,18 @@ import { InvariantViolation } from "../../TOOLS/Invariant.ts";
 import { workCardTurn } from "./work-card.ts";
 import { openContext as openWorkContext } from "../../WORK/lib/work.ts";
 import { OriginStore as WorkOriginStore } from "../../WORK/Notify.ts";
+import { ACK_TIMEOUT_MS, asDirect, ChatLanes, chatOf, mapUpdate, principalOnlyGroup, replyMarkup, scopeClaimsToBot, textPieces, TELEGRAM_TOKEN_ENV, TelegramClient, TG_HANDLE, updateSender, type Mapped } from "./telegram.ts";
 
-/** Relay F31: the principal's own number, where a reply from someone {{DA_NAME}} texted is forwarded. */
-function ownNumber(): string | undefined { return cfg.allowFrom.find(n => /^\+\d{8,15}$/.test(n)); }
+/** Relay F31: the principal's own number (or, on Telegram, their tg: handle), where a reply from someone {{DA_NAME}} texted is forwarded. */
+function ownNumber(): string | undefined { return cfg.allowFrom.find(n => /^\+\d{8,15}$/.test(n)) ?? (transport === "telegram" ? cfg.allowFrom.find(n => TG_HANDLE.test(n)) : undefined); }
 /** Relay F31 / ISC-423: the People name for any handle (phone in any format, email, thread id); unresolved is undefined. */
 const nameFor = (sender: string): string | undefined => identify(sender)?.name;
 
 const cfg = loadConfig();
 try { log("contacts_synced", syncContactChannels({ configPath: CONFIG })); }
 catch (error) { log("contacts_sync_failed", { error: error instanceof Error ? error.message : "Contact sync failed" }); }
-const transport: "linq" | "photon" = (cfg as { transport?: string }).transport === "linq" ? "linq" : "photon";
+const transportName = (cfg as { transport?: string }).transport;
+const transport: "linq" | "photon" | "telegram" = transportName === "linq" ? "linq" : transportName === "telegram" ? "telegram" : "photon";
 if (transport === "photon") invariant(cfg.projectId && cfg.projectSecret, "PHOTON_PROJECT_ID / PHOTON_PROJECT_SECRET missing from ~/.claude/.env");
 
 if (transport === "photon" && cfg.projectId === cfg.prodProjectId) {
@@ -124,7 +131,8 @@ const ratchet = serviceRatchet();
 // Relay F38: the Linq transport adds an authenticated read to each check and fails health on the first refused call.
 let linqAuth: (() => Promise<{ ok: true } | { ok: false; status: number; error?: string }>) | undefined;
 const health = startHealthCheck({
-  ask: () => { forgetSession(HEALTH_SENDER); return askDA(HEALTH_SENDER, HEALTH_PROMPT, cfg); },
+  // Relay+: the check's run is closed after its turn, so it never holds a warm process between checks.
+  ask: () => { forgetSession(HEALTH_SENDER); return askDA(HEALTH_SENDER, HEALTH_PROMPT, cfg, { oneShot: true }); },
   auth: () => linqAuth ? linqAuth() : Promise.resolve({ ok: true as const }),
   bridges: countBridges, emit: writeHealthEvent, log,
 });
@@ -139,6 +147,12 @@ interface TransportOps {
   hydrate?: (sender: string, thread: string, messageId: string) => Promise<{ replyTo?: string; count: number }>;
   /** Relay F32: a group's active members, read live for every group text so a newly added stranger is seen at once. */
   groupMembers?: () => Promise<string[]>;
+  /** Relay+ (ISC-23): a reply that streams in, where the transport can edit a message it sent (Telegram). */
+  stream?: () => ReplyStreamLike;
+  /** Relay+ (ISC-37, ISC-30): time line on the prompt, and the phone's voice setting. */
+  stampPrompt?: (prompt: string) => string;
+  voiceMode?: () => "off" | "on" | "once";
+  voiceOnceUsed?: () => void;
 }
 
 // Never await a task here: the loop must keep receiving so a follow-up, a "stop", or a second
@@ -167,7 +181,8 @@ function handleDispatch(space: MessageSpace, message: IncomingMessage, ops: Tran
       ringOf: ringOfSender,
       ...(ops.groupMembers ? { groupMembers: ops.groupMembers } : {}),
       herdr,
-      attachment: ingestAttachment,
+      // A Telegram photo carries its caption on the content (telegram.ts); the other transports never set one.
+      attachment: (sender, content) => ingestAttachment(sender, content, typeof content?.caption === "string" ? content.caption : ""),
       confirmOpen: sender => confirmIsOpen(sender, cfg),
       serviceRatchet: ratchet,
       heldAction: sender => heldDisplay(sender, cfg),
@@ -203,6 +218,10 @@ function handleDispatch(space: MessageSpace, message: IncomingMessage, ops: Tran
         return { handled: true, log: r.log };
       },
       ...(ops.hydrate ? { hydrate: ops.hydrate } : {}),
+      ...(ops.stream ? { stream: ops.stream } : {}),
+      ...(ops.stampPrompt ? { stampPrompt: ops.stampPrompt } : {}),
+      ...(ops.voiceMode ? { voiceMode: ops.voiceMode } : {}),
+      ...(ops.voiceOnceUsed ? { voiceOnceUsed: ops.voiceOnceUsed } : {}),
       send: ops.send,
       remoteLinks,
       typing: ops.typing, log,
@@ -424,6 +443,146 @@ if (transport === "linq") {
   await pump.run();
   // Draining: the process ends from restartWhenIdle's exit once the running turns settle.
   await new Promise<never>(() => {});
+}
+
+if (transport === "telegram") {
+  const env = loadEnv();
+  const token = env[TELEGRAM_TOKEN_ENV] ?? "";
+  invariant(!!token, `${TELEGRAM_TOKEN_ENV} missing from the install .env`);
+  invariant(cfg.allowFrom.some(h => TG_HANDLE.test(h)), "allowFrom must name the principal's Telegram handle, tg:<numeric user id>");
+  const tg = new TelegramClient({ token, log });
+  const bot = await tg.me();
+  scopeClaimsToBot(conversations, bot.id);
+  await registerCommands({ tg, log });
+  log("stream_connected", { transport });
+  // Relay+ (ISC-11, ISC-16): runs stay warm between texts, and a background task's report (a result no text asked
+  // for) goes to the conversation it belongs to as a new message, through the same redaction and record as a reply.
+  enableWarmRuns();
+  onBackgroundReport((meta, raw) => {
+    if (!meta.thread || !TG_HANDLE.test(meta.sender)) { log("background_report_dropped", { reason: "not a Telegram conversation" }); return; }
+    const chatId = meta.sender.slice("tg:".length);
+    const body = stripTerminalCodes(redactSecrets(raw));
+    if (!body.trim()) return;
+    void recordSend(conversations, meta.sender, meta.thread, body, "reply", () => {
+      const { text, markup } = replyMarkup(stampOutbound(chatId, body), HELD_ACTION_MARKS);
+      return tg.sendText(chatId, text, true, markup);
+    }).then(() => log("background_report_sent", { chars: body.length }), (e) => log("background_report_failed", { error: String(e).slice(0, 160) }));
+  });
+  // Telegram delivers an album (several photos sent at once) as one message per photo, all with the same
+  // media_group_id. They are held ALBUM_WAIT_MS after the last one arrives, then handed over as ONE message that
+  // carries every file (content.more), so the DA reads all of them before it answers.
+  const ALBUM_WAIT_MS = 2000;
+  const albums = new Map<string, { items: Mapped[]; timer?: ReturnType<typeof setTimeout> }>();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const contentOf = (item: Mapped): any => item.message.content;
+  const flushAlbum = (group: string) => {
+    const album = albums.get(group);
+    albums.delete(group);
+    if (!album?.items.length) return;
+    // The caption sits on one photo (usually the first); that one leads, the rest follow in order.
+    const lead = album.items.find(i => contentOf(i)?.caption) ?? album.items[0]!;
+    const rest = album.items.filter(i => i !== lead);
+    const merged: Mapped = { ...lead, message: { ...lead.message, content: { ...contentOf(lead), more: rest.map(contentOf) } } };
+    log("telegram_album", { count: album.items.length });
+    lanes.run(merged.space.chatId, () => handleTgItem(merged));
+  };
+  const lanes = new ChatLanes((error) => log("loop_error", { error: String(error).slice(0, 500) }));
+  const handleTgItem = async (input: Mapped) => {
+    let item = input;
+    // A group that holds only the principal and this bot is the principal's direct line; any other group stays a
+    // group, and handler.ts drops it (the Bot API cannot list a group's members).
+    if (item.space.type === "group") {
+      const privateGroup = await principalOnlyGroup(tg, item.space.chatId, item.message.sender?.id ?? "", cfg.allowFrom);
+      log("telegram_group", { private: privateGroup });
+      if (privateGroup) item = asDirect(item);
+    }
+    const { space, message } = item;
+    const inner = contentOf(item)?.type === "reply" ? contentOf(item).content : contentOf(item);
+    // A reply to a photo or file quotes it, so the principal sees which one each answer is about.
+    const quoteId = inner?.type === "attachment" ? Number(message.id.split(":").pop()) || undefined : undefined;
+    const receivedAt = new Date();
+    dispatch(space, message, {
+      // A held action, or a yes/no question the DA marked (session.ts), gets ✅ / ❌ buttons; mapUpdate reads a tap
+      // as a 👍 / 👎 on that message, so the tapback rules decide it exactly as they decide a reaction.
+      // Relay+ (ISC-38): every text the bridge sends here starts with its time line (menus are sent elsewhere, unstamped).
+      send: (body, rich) => {
+        const { text, markup } = replyMarkup(stampOutbound(space.chatId, body), HELD_ACTION_MARKS);
+        return tg.sendText(space.chatId, text, rich, markup, quoteId);
+      },
+      typing: state => tg.typing(space.chatId, state),
+      // Relay+ (ISC-37): the assistant gets the text under a line saying when it was sent and the gaps around it.
+      stampPrompt: (prompt) => stampInbound(space.chatId, prompt, message.timestamp, receivedAt),
+      // Relay+ (ISC-30): voice replies from the phone setting; "once" turns itself off after one voice reply.
+      voiceMode: () => CHAT_SETTINGS.read().voice,
+      voiceOnceUsed: () => {
+        const s = CHAT_SETTINGS.read();
+        if (s.voice !== "once") return;
+        CHAT_SETTINGS.write({ ...s, voice: "off" });
+        log("setting_changed", { who: "bridge", setting: "voice", from: "once", to: "off" });
+      },
+      // Relay+ (ISC-23): the reply streams into one message; the finished reply is written over it (buttons last).
+      stream: () => new ReplyStream({
+        header: () => replyTimeLine(space.chatId),
+        send: async (text) => Number((await tg.sendText(space.chatId, text, true, undefined, quoteId)).id.split(":").pop()),
+        edit: (id, text) => { const [piece] = textPieces(text, true); return tg.editText(space.chatId, id, piece!.text, piece!.entities); },
+        remove: (id) => tg.deleteMessage(space.chatId, id),
+        complete: (id, body) => { const { text, markup } = replyMarkup(body, HELD_ACTION_MARKS); return tg.replaceText(space.chatId, id, text, true, markup); },
+        ref: (id) => `${space.chatId}:${id}`,
+        log,
+      }),
+      react: async (m, emoji) => {
+        if (m.id !== message.id || message.id.startsWith("react:")) throw new Error("react unavailable");
+        await tg.react(message.id, emoji);
+      },
+      // 👀 on receipt (F8 ISC-78). Bots have no read receipts, so the reaction is the receipt. It stays, as on iMessage.
+      // Relay+ (2026-12-13): one short attempt, no retry. A failure reaches the handler, which logs ack_failed with
+      // the cause; the handler never waits on it before working on the reply.
+      ack: async (m) => {
+        if (m.id !== message.id || message.id.startsWith("react:")) return undefined;
+        await tg.react(message.id, "👀", { timeoutMs: ACK_TIMEOUT_MS, retries: 0 });
+        return undefined;
+      },
+      sendVoice: async (body) => {
+        const { buffer, mimeType } = await synthesizeSpeech(body);
+        return tg.sendFile("sendVoice", space.chatId, new Uint8Array(buffer), "voice.mp3", mimeType);
+      },
+    });
+  };
+  // Relay+ (2026-12-13 audit): the poll loop never waits on a Telegram call. Each update is handled in its chat's
+  // lane: one chat's updates stay in order, and a slow settings menu, button or group check in one chat holds up
+  // neither the next poll nor any other chat. Direct texts are handed to the handler at once, as before.
+  for await (const update of tg.updates()) {
+    lanes.run(chatOf(update), async () => {
+      // Relay+ (ISC-33): /settings, /set, /voice and menu taps are the bridge's own; the assistant never sees them.
+      if (await handleSettingsUpdate(update, { tg, allowFrom: cfg.allowFrom, store: CHAT_SETTINGS, log })) return;
+      const sender = updateSender(update);
+      const cq = update.callback_query;
+      if (cq?.id) {
+        // Stop the button's spinner. Only the principal's tap takes the buttons off its message; anyone else's tap is
+        // dropped by the handler like any stranger's text, and the buttons stay for the principal. Neither call is
+        // waited on; call() logs a failure.
+        const principal = !!sender && cfg.allowFrom.includes(sender);
+        const yes = cq.data === "confirm:yes";
+        void tg.call("answerCallbackQuery", { callback_query_id: cq.id, ...(principal ? { text: yes ? "✅ Yes" : "❌ No" } : {}) }).catch(() => {});
+        if (principal && cq.message?.chat?.id && cq.message?.message_id) {
+          void tg.call("editMessageReplyMarkup", { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+        }
+        log("telegram_button", { choice: yes ? "yes" : "no", principal });
+      }
+      for (const item of mapUpdate(update, tg)) {
+        const group = contentOf(item)?.type === "attachment" ? contentOf(item).group as string | undefined : undefined;
+        if (group) {
+          const album = albums.get(group) ?? { items: [] };
+          album.items.push(item);
+          if (album.timer) clearTimeout(album.timer);
+          album.timer = setTimeout(() => flushAlbum(group), ALBUM_WAIT_MS);
+          albums.set(group, album);
+          continue;
+        }
+        await handleTgItem(item);
+      }
+    });
+  }
 }
 
 const app = await Spectrum({

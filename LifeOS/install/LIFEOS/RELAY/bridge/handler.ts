@@ -12,6 +12,7 @@ import { HELD_SUMMARY_MAX, PLAIN_HELD_PREFIX, heldSummaryText } from "../../../h
 import { daName, identify, principalName, recordableId, UNKNOWN_ID, UNKNOWN_SENDER, type Person, type Speaker } from "./identity.ts";
 import type { ConversationMessage } from "./conversation.ts";
 import { alertText, ASK_TEXT, emailAlert, LOCK_PROMPT, MISS_PROMPT, screenOffText, UNLOCKED, type Attempt, type LockAlert, type Reason, type ScreenResult } from "./textlock.ts";
+import type { ReplyStreamLike } from "./stream.ts";
 
 export interface IncomingMessage {
   id: string;
@@ -48,7 +49,7 @@ export interface HandlerDependencies {
   chatFrom?: string[];
   /** hold: how this text relates to the guard's held action (heldLineRelation). */
   admit: (sender: string, body: string, opts?: { hold?: HoldRelation }) => { prompt: string } | { reply: string };
-  ask: (sender: string, prompt: string, context: { thread: string; messageId: string; replyTo?: string; /** Relay F54 ISC-1372 */ lane?: "app"; call?: string; onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; signal?: AbortSignal; /** Tex F22: the session hands back a writer for mid-turn texts, then undefined when it closes. */ steer?: (write: ((text: string) => boolean) | undefined) => void }) => Promise<{ text: string; cancelled?: boolean; failure?: string; error?: string; /** Tex F22 ISC-329: the second-look line for a held send to someone else. */ secondLook?: string; /** Tex F22 ISC-343: codes the turn read from mail; what is logged or recorded of this turn has them masked. */ seenCodes?: readonly string[] }>;
+  ask: (sender: string, prompt: string, context: { thread: string; messageId: string; replyTo?: string; /** Relay F54 ISC-1372 */ lane?: "app"; call?: string; onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; /** Relay+ (ISC-23): the reply as written so far. */ onPreview?: (text: string) => void; signal?: AbortSignal }) => Promise<{ text: string; cancelled?: boolean; failure?: string; error?: string; /** Tex F22 ISC-329: the second-look line for a held send to someone else. */ secondLook?: string; /** Tex F22 ISC-343: codes the turn read from mail; what is logged or recorded of this turn has them masked. */ seenCodes?: readonly string[] }>;
   /** Relay ISA F12: a text that asks for herdr is also mirrored live into a herdr workspace on the Mac. */
   herdr?: { route: (text: string) => { herdr: boolean; prompt: string }; open: (thread: string, prompt: string) => Promise<HerdrRun> };
   /** Visible receipt (👀 reaction + read receipt) the moment a principal text arrives; resolves to an undo. */
@@ -65,6 +66,13 @@ export interface HandlerDependencies {
   chat?: (sender: string, history: string, body: string, who: Speaker) => Promise<{ text: string }>;
   attachment: (sender: string, content: any) => Promise<{ prompt: string; voice?: boolean }>;
   send: (body: string, rich: boolean) => Promise<{ id: string; timestamp?: Date } | undefined>;
+  /** Relay+ (ISC-23): a reply that streams in as it is written, on a transport that can edit messages (Telegram). */
+  stream?: () => ReplyStreamLike;
+  /** Relay+ (ISC-37): puts the time line on the text the assistant gets (Telegram, when the setting is on). */
+  stampPrompt?: (prompt: string) => string;
+  /** Relay+ (ISC-30): the phone's voice setting; "once" is spent by the next voice reply. */
+  voiceMode?: () => "off" | "on" | "once";
+  voiceOnceUsed?: () => void;
   /** Rewrites local-only URLs in a text to the principal (remote-links.ts); contacts never get it. */
   remoteLinks?: (text: string) => string;
   typing: (state: "start" | "stop") => Promise<unknown>;
@@ -211,16 +219,23 @@ export function isSpokenTurn(message: IncomingMessage): boolean {
   return s === CALL_SERVICE || s === APP_CALL_SERVICE;
 }
 
-/** An allowlisted number is the principal only over iMessage, or on a call the bridge itself marked. Every other
- *  service is refused before the agent sees the text: SMS and RCS, and equally a missing or unrecognized marker,
- *  since a sender id with no verified iMessage marker proves nothing about who sent it (Relay F20; fail closed
- *  since rc review 9.3.403.0, which found an unmarked text reaching the agent before any mark was recorded). */
+/** The sender service the Telegram transport sets (telegram.ts TG_SERVICE). */
+export const TELEGRAM_SERVICE = "Telegram";
+
+/** An allowlisted number is the principal only over iMessage, or on a call the bridge itself marked; an allowlisted
+ *  `tg:` handle is the principal over Telegram (Relay+). Every other service is refused before the agent sees the
+ *  text: SMS and RCS, and equally a missing or unrecognized marker, since a sender id with no verified iMessage marker
+ *  proves nothing about who sent it (Relay F20; fail closed since rc review 9.3.403.0, which found an unmarked text
+ *  reaching the agent before any mark was recorded). */
 export function principalTier(message: IncomingMessage, allowFrom: string[]): boolean {
   if (!message.sender || !allowFrom.includes(message.sender.id)) return false;
   const service = message.sender.service;
   // CALL_SERVICE is set only by the bridge, for a request spoken on a call the Worker admitted after the passphrase
   // (Relay F29); the Linq mapping drops any service it does not know, so a text can never carry it.
-  return service === "iMessage" || service === CALL_SERVICE || service === APP_CALL_SERVICE;
+  if (service === "iMessage" || service === CALL_SERVICE || service === APP_CALL_SERVICE) return true;
+  // A Telegram user id is set by Telegram's servers on every update, never by the sender, so an allowlisted
+  // `tg:<id>` is the principal. Only the Telegram transport (telegram.ts) produces that handle and that service.
+  return service === TELEGRAM_SERVICE && /^tg:\d+$/.test(message.sender.id);
 }
 
 /** Terminal escape sequences, plus the colour fragments left when iMessage drops the ESC byte ("[38;2;59;130;246m",
@@ -235,8 +250,24 @@ export function withOutboundRedaction(d: HandlerDependencies): HandlerDependenci
     ...d,
     send: (body, rich) => d.send(stripTerminalCodes(redactSecrets(body)), rich),
     ...(d.sendVoice ? { sendVoice: (text: string) => d.sendVoice!(stripTerminalCodes(redactSecrets(text))) } : {}),
+    // Relay+: a streamed reply is outbound text from its first edit, so every preview, final and note is redacted too.
+    ...(d.stream ? { stream: () => redactedStream(d.stream!()) } : {}),
   };
 }
+
+function redactedStream(s: ReplyStreamLike): ReplyStreamLike {
+  const clean = (t: string) => stripTerminalCodes(redactSecrets(t));
+  return {
+    preview: (t) => s.preview(clean(t)),
+    started: () => s.started(),
+    get closed() { return s.closed; },
+    finish: (body) => s.finish(clean(body)),
+    fail: (note) => s.fail(clean(note)),
+  };
+}
+
+/** How every held-action line starts; the Telegram transport puts ✅ / ❌ buttons under a reply that carries it. */
+export const HELD_ACTION_MARK = "🔒 Held for your yes:";
 
 /** The bridge-written line that names the held action, so what the principal approves is what the guard holds.
  *  The action is shown whole, never cut (GHSA-6q53-xxc5-7rhv, @hjbrandt): the guard never holds one longer than
@@ -261,9 +292,13 @@ export function heldActionLine(summary: string): string {
   // Relay F52 ISC-541: a plain sentence the guard wrote is shown exactly as it wrote it, never wrapped around a command.
   if (summary.startsWith(PLAIN_HELD_PREFIX)) return summary;
   const s = heldSummaryText(summary);
-  if (s.length <= HELD_SUMMARY_MAX) return `🔒 Held for your yes: ${s}. Run it?`;
+  if (s.length <= HELD_SUMMARY_MAX) return `${HELD_ACTION_MARK} ${s}. Run it?`;
   return `🔒 Held, and too long to show you whole (${s.length} characters), so it can't be approved by text. It starts: ${s.slice(0, 120).replace(/\?/g, "")}… Ask me for that one step on its own.`;
 }
+
+/** Relay+: the marks that open an approvable held-action line, so the Telegram transport puts ✅ / ❌ under it. The
+ *  too-long line is not approvable by text and carries neither. */
+export const HELD_ACTION_MARKS: readonly string[] = [HELD_ACTION_MARK, PLAIN_HELD_PREFIX];
 
 /** What the record holds in place of a countersign, the same rule the thread uses. */
 const OMITTED = "[authentication continuation; content omitted]";
@@ -291,6 +326,8 @@ export function groupLine(m: ConversationMessage): object {
   const label = /^([^:\n]{1,80}): /.exec(m.text)?.[1];
   return { ...rest, ...(label ? { speaker: label } : {}) };
 }
+/** Relay+ (2026-12-13): the cause a failure log carries: the error's own words, secrets redacted, kept short. */
+export const errorText = (error: unknown): string => redactSecrets(String((error as Error)?.message ?? error)).slice(0, 160);
 const textOf = (content: any): string => content?.type === "text" ? content.text : content?.type === "markdown" ? content.markdown : "";
 
 /** The production entry point, with transport side effects injected for replays. Callers must NOT await it
@@ -468,7 +505,7 @@ async function handleTurn(space: MessageSpace, message: IncomingMessage, deps: H
   const sender = message.sender?.id ?? "";
   const principalDirect = message.direction === "inbound" && principalTier(message, d.allowFrom) && !isGroup(space) && !!message.id && !!space.id;
   // Seen, visibly, before anything else happens — even when this text queues behind a running task (ISC-78).
-  const acked = principalDirect && message.content?.type !== "reaction" && d.ack ? d.ack(message).then((undo) => { d.log("acked"); return undo; }, () => { d.log("ack_failed"); return undefined; }) : undefined;
+  const acked = principalDirect && message.content?.type !== "reaction" && d.ack ? d.ack(message).then((undo) => { d.log("acked"); return undo; }, (error) => { d.log("ack_failed", { error: errorText(error) }); return undefined; }) : undefined;
   const release = async () => { const undo = await acked; if (undo) await undo().catch(() => d.log("unack_failed")); };
   d.sweep?.();
   // "stop" cancels the running task now instead of waiting behind it (ISC-80).
@@ -478,33 +515,23 @@ async function handleTurn(space: MessageSpace, message: IncomingMessage, deps: H
     try { await stopTask(space, message, d, running); } finally { d.sweep?.(); await release(); }
     return;
   }
-  // Relay F46: a locked line takes only the passphrase; an open one screens every principal text before it can steer or queue.
+  // Relay F46: a locked line takes only the passphrase; an open one screens every principal text before it can queue.
   // Relay F54 ISC-1370: a spoken turn has its own door's proof and never touches the text line's lock.
   const spoken = isSpokenTurn(message);
   if (principalDirect && !spoken && d.lock && await lockGate(space, message, d)) { d.sweep?.(); await release(); return; }
-  // Tex F22 steering: a principal text that arrives while a task runs joins that task at its next tool boundary,
-  // after the same admission and service checks as any text. Tapbacks, attachments, acks, held-action answers and
-  // anything the countersign check catches never steer; they take the queue below.
-  let claimed = false;
-  // Relay F54 ISC-1371: a spoken turn never steers a task a text started; it takes the queue.
-  const steerBody = principalDirect && !spoken && running?.steer ? steerableText(message, d, sender) : undefined;
-  if (steerBody !== undefined) {
-    const steered = await steerTask(space, message, d, key, running!, steerBody);
-    if (steered.done) { d.sweep?.(); await release(); return; }
-    claimed = steered.claimed;
-  }
-  // The 👀 acknowledges follow-up texts while they wait for the active turn to finish.
+  // Relay+ (ISC-12, ISC-13): every text gets exactly one reply of its own. A text sent while an earlier one is still
+  // being worked on waits its turn in this conversation's queue, silently (the 👀 is its acknowledgement); it is
+  // never steered into the running turn, where it would get no reply of its own (the 5 Dec folded replies).
   const followUp = principalDirect && active.has(key);
   if (followUp) d.log("queued_followup");
   const previous = active.get(key) ?? Promise.resolve();
-  const next = previous.catch(() => {}).then(() => processMessage(space, message, d, key, followUp, claimed));
+  const next = previous.catch(() => {}).then(() => processMessage(space, message, d, key, followUp));
   active.set(key, next);
   try { await next; } finally { if (active.get(key) === next) active.delete(key); d.sweep?.(); await release(); }
 }
 const active = new Map<string, Promise<void>>();
-/** The task running on a thread: its stop switch, the writer that steers it while it can take a text (F22), and how
- *  it ended, which a text steered into it reports as its own outcome. */
-interface TaskSlot { controller: AbortController; steer?: (text: string) => boolean; /** ISC-1388: a steered text joins the request the status writer sees. */ noteRequest?: (text: string) => void; replied?: boolean; cancelled?: boolean; failure?: string }
+/** The task running on a thread: its stop switch, and how it ended. Relay+ steers no text into it (ISC-12). */
+interface TaskSlot { controller: AbortController; replied?: boolean; cancelled?: boolean; failure?: string }
 const tasks = new Map<string, TaskSlot>();
 
 /** The recent thread lines the screen reads as context (Relay F46). */
@@ -587,55 +614,6 @@ async function lockGate(space: MessageSpace, message: IncomingMessage, d: Handle
   return true;
 }
 
-/** Wraps a steered text so the model reads it as a change to the task it is running, like FOLLOW_UP_NOTE. */
-export const STEER_NOTE = "\n[Sent by the principal while you were still working on this task. It may add to, narrow, or correct what you are doing rather than start something new: fold it in, don't redo work already done, and answer it in the same one reply.]";
-
-/** The text a message would steer with, or undefined when it must take the normal queue. Only plain principal text
- *  steers: a tapback, attachment or voice note, a pure ack, an answer while a held action is open, and any text the
- *  countersign check catches all go through processMessage, where their own rules apply. */
-function steerableText(message: IncomingMessage, d: HandlerDependencies, sender: string): string | undefined {
-  const outer = message.content;
-  const content = outer?.type === "reply" ? outer.content : outer;
-  if (content?.type !== "text" && content?.type !== "markdown") return undefined;
-  const body = textOf(content);
-  if (typeof body !== "string" || !body.trim()) return undefined;
-  if (isStopCommand(body) || isPureAck(body)) return undefined;
-  if (d.safeHistoryText && !d.safeHistoryText(body)) return undefined;
-  if (d.confirmOpen?.(sender)) return undefined;
-  return body;
-}
-
-/** Writes a principal text into the running task (Tex F22, ISC-318). done:false hands it back to the queue; claimed
- *  says the inbound id is already taken, so processMessage must not claim it again. */
-async function steerTask(space: MessageSpace, message: IncomingMessage, d: HandlerDependencies, key: string, slot: TaskSlot, body: string): Promise<{ done: true } | { done: false; claimed: boolean }> {
-  const sender = message.sender!.id;
-  if (!d.store.claim(sender, space.id, message.id)) { d.log("duplicate_inbound"); return { done: true }; }
-  d.log("principal_service", { service: message.sender?.service ?? "absent" });
-  if (message.sender?.service === "iMessage") d.serviceRatchet?.mark(sender);
-  const gate = d.admit(sender, body, { hold: "early" });
-  if ("reply" in gate) {
-    await recordSend(d.store, sender, space.id, gate.reply, "reply", () => d.send(gate.reply, false), message.id);
-    d.store.finishReply(sender, space.id, message.id);
-    d.log("replied", { sender, ring: 0, chars: gate.reply.length, gated: true });
-    return { done: true };
-  }
-  invariant(gate.prompt.trim().length > 0, "a steered text must carry words");
-  const outer = message.content;
-  const replyTo = outer?.type === "reply" && outer.target?.space?.id === space.id && typeof outer.target.id === "string" ? outer.target.id : undefined;
-  if (!(slot.steer?.(gate.prompt + STEER_NOTE) ?? false)) { d.log("steer_missed"); return { done: false, claimed: true }; }
-  slot.noteRequest?.(body);
-  d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: body, source: "principal", replyTo });
-  d.store.prune(sender, space.id);
-  d.store.finishReply(sender, space.id, message.id);
-  d.log("steered_into_task", { sender, chars: body.length });
-  // The running task's one reply answers this text too, so this turn ends when that task does, with its outcome.
-  await (active.get(key) ?? Promise.resolve()).catch(() => {});
-  if (slot.cancelled) d.log("task_cancelled_no_reply", { sender, steered: true });
-  else if (slot.failure) d.log("ask_failed", { failure: slot.failure, steered: true });
-  else if (slot.replied) d.log("replied", { sender, ring: 0, chars: 0, steered: true });
-  return { done: true };
-}
-
 async function stopTask(space: MessageSpace, message: IncomingMessage, d: HandlerDependencies, running: TaskSlot): Promise<void> {
   const sender = message.sender!.id;
   if (!d.store.claim(sender, space.id, message.id)) { d.log("duplicate_inbound"); return; }
@@ -647,10 +625,11 @@ async function stopTask(space: MessageSpace, message: IncomingMessage, d: Handle
   d.log("stopped_by_principal");
 }
 
-/** Appended to a text that arrived while the one before it was still running, so it is read in that context. */
-export const FOLLOW_UP_NOTE = "\n[Sent while you were still working on the principal's previous message. Read it with that message and your reply to it: it may add to, narrow, or correct the same request rather than start a new one. Do what it asks in that light, and don't redo work already done.]";
+/** Relay+ (ISC-13): appended to a text that was sent before the reply to the one ahead of it arrived. That reply has
+ *  already been sent, so the text is answered on its own; it is never folded into the earlier answer. */
+export const FOLLOW_UP_NOTE = "\n[Sent before your reply to their previous message reached them. That reply has already been sent; answer this message on its own, without repeating it.]";
 
-async function processMessage(space: MessageSpace, message: IncomingMessage, d: HandlerDependencies, key: string, followUp = false, claimed = false): Promise<void> {
+async function processMessage(space: MessageSpace, message: IncomingMessage, d: HandlerDependencies, key: string, followUp = false): Promise<void> {
   const sender = message.sender?.id ?? "";
   if (message.direction !== "inbound") return;
   const service = message.sender?.service;
@@ -683,9 +662,9 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       // Tex F22 ISC-348: the record gets the masked copy saved before the crash; the principal gets the reply as written.
       await recordSend(d.store, sender, space.id, `${RECOVERED_LEAD}${pending.recorded ?? pending.text}`, "reply", () => d.send(body, principal), pending.requestId);
       d.store.finishReply(sender, space.id, pending.requestId);
-    } catch { d.store.releaseReply(sender, space.id, pending.requestId); d.log("pending_reply_retry_failed"); }
+    } catch (error) { d.store.releaseReply(sender, space.id, pending.requestId); d.log("pending_reply_retry_failed", { error: errorText(error) }); }
   }
-  if (!claimed && !d.store.claim(sender, space.id, message.id)) {
+  if (!d.store.claim(sender, space.id, message.id)) {
     d.log("duplicate_inbound");
     if (d.store.incomplete(sender, space.id, message.id)) {
       const warning = "The earlier attempt was interrupted. Some work may have completed; I need to check its saved session before repeating any action.";
@@ -710,6 +689,18 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   const send = (raw: string, rich = false, source: "reply" | "status" = "reply") => {
     const text = principal && d.remoteLinks ? d.remoteLinks(raw) : raw;
     return recordSend(d.store, sender, space.id, maskSeenCodes(text, seenCodes), source, () => d.send(text, rich), message.id);
+  };
+  /** Relay+ (ISC-25, ISC-27): the reply, written over the streamed message when there is one. A failed turn keeps
+   *  what was shown and adds the note. If the final edit cannot land, the reply is sent as a new message instead. */
+  const sendReply = (raw: string, live: ReplyStreamLike | undefined, failed: boolean) => {
+    const text = principal && d.remoteLinks ? d.remoteLinks(raw) : raw;
+    return recordSend(d.store, sender, space.id, maskSeenCodes(text, seenCodes), "reply", async () => {
+      if (live?.started()) {
+        const done = await (failed ? live.fail(text) : live.finish(text)).catch((error) => { d.log("stream_final_failed", { error: String(error).slice(0, 160) }); return undefined; });
+        if (done) return done;
+      }
+      return d.send(text, true);
+    }, message.id);
   };
   if (contact) {
     if (content?.type === "reaction") { d.log("tapback_contact_ignored"); d.store.finishReply(sender, space.id, message.id); return; }
@@ -797,8 +788,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
         else { await lockOn(space, message, d, s, body); return; }
       }
     }
-    catch {
-      d.log("attachment_failed");
+    catch (error) {
+      d.log("attachment_failed", { error: errorText(error) });
       const audio = content?.type === "voice" || isAudio(content?.mimeType, content?.name);
       await send(audio ? "🎙️ I couldn't make out that voice message. Mind sending it again, or typing it?" : "That attachment didn't come through on my side. Please send it again.");
       d.store.finishReply(sender, space.id, message.id); return;
@@ -844,7 +835,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   }
   d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: historyText, source: "principal", replyTo });
   d.store.prune(sender, space.id);
-  await d.typing("start").catch(() => {});
+  // Relay+: never awaited. On a test Mac a hung "typing…" call held a reply back 16 s (2026-12-05 11:14:39).
+  void d.typing("start").catch(() => {});
   // iMessage drops the typing bubble after about a minute, so it is refreshed while the task runs.
   const typingRefresh = setInterval(() => { void d.typing("start").catch(() => {}); }, 50_000);
   // Relay F8 ISC-1387: the status is written for this turn from the recorded request (never an authentication phrase)
@@ -856,11 +848,11 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     ...(d.statusLine ? { write: d.statusLine } : {}),
     send: (text, meta) => {
       d.log("progress_sent", { n: progress.count, written: meta.written, ...(meta.reason ? { reason: meta.reason } : {}) });
-      return send(text, false, "status").catch(() => d.log("progress_send_failed"));
+      return send(text, false, "status").catch((error) => d.log("progress_send_failed", { error: errorText(error) }));
     },
   }).start();
   const controller = new AbortController();
-  const slot: TaskSlot = { controller, noteRequest: (text) => progress.addRequest(text) };
+  const slot: TaskSlot = { controller };
   tasks.set(key, slot);
   const route = content?.type !== "reaction" && !spokenTurn && d.herdr ? d.herdr.route(gate.prompt) : undefined;
   // Relay F54 ISC-1372: an app turn's session runs in the app lane, so the guard holds for the card on the phone.
@@ -871,23 +863,31 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     mirror = await d.herdr!.open(space.id, route.prompt).catch(() => undefined);
     d.log("herdr_mirror", { ok: !!mirror?.ok });
   }
-  const wantsVoice = voiceIn || asksForVoice(content?.type === "text" ? content.text : content?.type === "markdown" ? content.markdown : "");
+  const voiceMode = d.voiceMode?.() ?? "off";
+  const wantsVoice = voiceIn || voiceMode !== "off" || asksForVoice(content?.type === "text" ? content.text : content?.type === "markdown" ? content.markdown : "");
   if (wantsVoice && d.sendVoice) gate.prompt += `\n${SPOKEN_INSTRUCTION}`;
+  if (d.stampPrompt) gate.prompt = d.stampPrompt(gate.prompt);
   if (followUp && content?.type !== "reaction") gate.prompt += FOLLOW_UP_NOTE;
+  // Relay+ (ISC-23): the principal's reply streams in where the transport can edit; local links rewritten as they go.
+  const live = principal ? d.stream?.() : undefined;
   try {
     const r = await d.ask(sender, gate.prompt, {
       thread: space.id, messageId: message.id, replyTo,
       onEvent: (e) => progress.note(e), signal: controller.signal,
-      steer: (write) => { slot.steer = write; },
       ...(mirror?.ok ? { onLine: (l: string) => mirror!.line(l) } : {}),
       ...appLane,
+      ...(live ? { onPreview: (t: string) => live.preview(d.remoteLinks ? d.remoteLinks(t) : t) } : {}),
     });
     // ISC-1390: a status still being written is dropped, and one already on its way lands before the answer.
     await progress.stop();
     seenCodes = r.seenCodes ?? [];
     if (r.failure) { slot.failure = r.failure; d.log("ask_failed", { failure: r.failure, reason: String(r.error ?? "").slice(0, 160) }); }
     if (r.cancelled) slot.cancelled = true;
-    if (r.cancelled) { d.store.finishReply(sender, space.id, message.id); d.log("task_cancelled_no_reply", { sender }); return; }
+    if (r.cancelled) {
+      // A streamed message never keeps its cursor: "stop" ends it with a note (not recorded as a reply).
+      if (live?.started()) await live.fail("⏹ Stopped.").catch(() => {});
+      d.store.finishReply(sender, space.id, message.id); d.log("task_cancelled_no_reply", { sender }); return;
+    }
     // A stray SPOKEN line never reaches the screen, whether or not a voice note was asked for.
     const split = splitSpoken(r.text);
     const body = mirror ? `${split.text}\n\n${mirror.note}` : split.text;
@@ -899,7 +899,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     const shown = held ? `${body}\n\n${look}${heldActionLine(held)}` : body;
     const spoken = split.spoken;
     d.store.prepareReply(sender, space.id, message.id, shown, maskSeenCodes(shown, seenCodes), replyTarget(space, true));
-    await sendPrepared(d, sender, space.id, message.id, () => send(shown, true));
+    await sendPrepared(d, sender, space.id, message.id, () => sendReply(shown, live, !!r.failure));
     d.store.finishReply(sender, space.id, message.id);
     slot.replied = true;
     d.log("replied", { sender, ring: 0, chars: shown.length, rich: true, progressTexts: progress.count });
@@ -907,12 +907,15 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       try {
         await recordSend(d.store, sender, space.id, maskSeenCodes(`[Voice note] ${spoken}`, seenCodes), "reply", () => d.sendVoice!(spoken), message.id);
         d.log("voice_reply_sent", { chars: spoken.length, fullChars: shown.length });
-      } catch { d.log("voice_reply_failed"); }
+        if (voiceMode === "once") d.voiceOnceUsed?.();
+      } catch (error) { d.log("voice_reply_failed", { error: errorText(error) }); }
     }
   } finally {
     void progress.stop(); clearInterval(typingRefresh); mirror?.finish();
-    slot.steer = undefined; slot.noteRequest = undefined;
+    // Whatever went wrong on the way, a streamed message ends without its cursor.
+    if (live && !live.closed) void live.fail("⚠️ That reply was cut short.").catch(() => {});
     if (tasks.get(key) === slot) tasks.delete(key);
-    await d.typing("stop").catch(() => {});
+    // Not awaited either: a slow stop would hold the next queued text behind it.
+    void d.typing("stop").catch(() => {});
   }
 }
