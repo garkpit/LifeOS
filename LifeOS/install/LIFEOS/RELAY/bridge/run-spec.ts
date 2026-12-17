@@ -4,6 +4,10 @@
  */
 import { createHash } from "node:crypto";
 
+/** The desk's rules that hold a text back. Its "allow" rules are never carried: leaving them out only makes a text ask more. */
+export interface DeskRules { deny: string[]; ask: string[]; autoMode?: Record<string, unknown> }
+export type DeskHooks = { on: true } | { on: false; rules: DeskRules };
+
 export interface RunArgsInput {
   systemPrompt: string;
   model?: string;
@@ -11,10 +15,10 @@ export interface RunArgsInput {
   effort?: string;
   /**
    * Relay+ (Spike E): with desk hooks off no user settings load (--setting-sources ""), so their hooks do not run;
-   * the desk's permissions.deny rules are carried into the bridge's own --settings so a text loses none of them.
-   * The guard rides in --settings either way.
+   * the desk's rules (never, ask first, and the auto-mode judge's own list) are carried into the bridge's own
+   * --settings so a text loses none of them. The guard rides in --settings either way.
    */
-  deskHooks?: { on: true } | { on: false; deny: string[] };
+  deskHooks?: DeskHooks;
   /** The texting guard's registration (session.ts GUARD_SETTINGS); always passed, never left to harness settings. */
   guardSettings: string;
   allowedTools: string;
@@ -40,7 +44,7 @@ export function runArgs(input: RunArgsInput): string[] {
     "--system-prompt-snapshot", "off",
     "--setting-sources", input.deskHooks?.on === false ? "" : "user",
     // The texting guard, registered by the bridge and never by harness settings.
-    "--settings", input.deskHooks?.on === false ? withDeny(input.guardSettings, input.deskHooks.deny) : input.guardSettings,
+    "--settings", input.deskHooks?.on === false ? withDeskRules(input.guardSettings, input.deskHooks.rules) : input.guardSettings,
     // No MCP servers in a text session (the guard cannot see inside them). The CLI wants a full document, not "{}".
     "--strict-mcp-config", "--mcp-config", input.mcpConfig ?? JSON.stringify({ mcpServers: {} }),
     "--allowedTools", input.allowedTools,
@@ -49,11 +53,28 @@ export function runArgs(input: RunArgsInput): string[] {
   ];
 }
 
-/** The bridge's guard registration with the desk's deny rules added (desk hooks off). */
-export function withDeny(guardSettings: string, deny: string[]): string {
-  if (!deny.length) return guardSettings;
-  const s = JSON.parse(guardSettings) as Record<string, unknown> & { permissions?: { deny?: string[] } };
-  return JSON.stringify({ ...s, permissions: { ...s.permissions, deny: [...new Set([...(s.permissions?.deny ?? []), ...deny])] } });
+/** The bridge's guard registration with the desk's rules added (desk hooks off). */
+export function withDeskRules(guardSettings: string, rules: DeskRules): string {
+  const s = JSON.parse(guardSettings) as Record<string, unknown> & { permissions?: { deny?: string[]; ask?: string[] } };
+  const both = (mine: string[] | undefined, desk: string[]) => [...new Set([...(mine ?? []), ...desk])];
+  return JSON.stringify({ ...s,
+    permissions: { ...s.permissions, deny: both(s.permissions?.deny, rules.deny), ask: both(s.permissions?.ask, rules.ask) },
+    ...(rules.autoMode ? { autoMode: rules.autoMode } : {}) });
+}
+
+/**
+ * The rules in the desk's settings.json, or undefined when they cannot be read with certainty (no file, broken JSON,
+ * a list that is not a list of strings). The caller then leaves desk hooks on, so a text never runs without them.
+ */
+export function readDeskRules(settingsJson: string | undefined): DeskRules | undefined {
+  try {
+    const s = JSON.parse(settingsJson ?? "") as { permissions?: { deny?: unknown; ask?: unknown }; autoMode?: unknown };
+    const list = (v: unknown): string[] | undefined => v === undefined ? [] : Array.isArray(v) && v.every((x) => typeof x === "string") ? v as string[] : undefined;
+    const deny = list(s.permissions?.deny), ask = list(s.permissions?.ask);
+    if (!s.permissions || !deny || !ask) return undefined;
+    if (s.autoMode !== undefined && (typeof s.autoMode !== "object" || s.autoMode === null || Array.isArray(s.autoMode))) return undefined;
+    return { deny, ask, ...(s.autoMode ? { autoMode: s.autoMode as Record<string, unknown> } : {}) };
+  } catch { return undefined; }
 }
 
 export interface RunEnvInput {

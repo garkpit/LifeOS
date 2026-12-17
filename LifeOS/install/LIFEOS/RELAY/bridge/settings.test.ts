@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { COMPUTER_ONLY, DEFAULT_SETTINGS, detailMenu, findSetting, overviewMenu, parseSettingsCommand, parseSettingsData, runSettingsCommand, SETTINGS, SETTINGS_DATA, SettingsStore, validSettings } from "./settings.ts";
 import { handleSettingsUpdate, registerCommands } from "./tg-settings.ts";
 import { mapUpdate, TelegramClient } from "./telegram.ts";
-import { runArgs as buildRunArgs, withDeny } from "./run-spec.ts";
+import { readDeskRules, runArgs as buildRunArgs } from "./run-spec.ts";
 import { FakeTelegram, FAKE_TOKEN } from "./testing/FakeTelegram.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "relay-settings-"));
@@ -74,16 +74,23 @@ describe("ISC-32: every run passes --model and --effort from the settings", () =
     expect(sonnet).toContain("sonnet");
     expect(sonnet[sonnet.indexOf("--effort") + 1]).toBe("low");
   });
-  test("desk hooks off: no user settings load, the guard stays, and the desk's deny rules come along", () => {
-    const args = buildRunArgs({ systemPrompt: "s", guardSettings: GUARD, allowedTools: "Read", deskHooks: { on: false, deny: ["Bash(rm -rf ~/*)"] } });
+  test("desk hooks off: no user settings load, the guard stays, and the desk's never, ask-first and auto-mode rules come along", () => {
+    const args = buildRunArgs({ systemPrompt: "s", guardSettings: GUARD, allowedTools: "Read", deskHooks: { on: false, rules: { deny: ["Bash(rm -rf ~/*)"], ask: ["Edit(~/.claude/hooks/**)"], autoMode: { hard_deny: ["Bash(mkfs*)"] } } } });
     expect(args[args.indexOf("--setting-sources") + 1]).toBe("");
     const settings = JSON.parse(args[args.indexOf("--settings") + 1]!);
     expect(settings.hooks).toEqual({ PreToolUse: [] });
     expect(settings.permissions.deny).toEqual(["Bash(rm -rf ~/*)"]);
-    expect(withDeny(GUARD, [])).toBe(GUARD);
+    expect(settings.permissions.ask).toEqual(["Edit(~/.claude/hooks/**)"]);
+    expect(settings.permissions.allow).toBeUndefined();
+    expect(settings.autoMode).toEqual({ hard_deny: ["Bash(mkfs*)"] });
     const on = buildRunArgs({ systemPrompt: "s", guardSettings: GUARD, allowedTools: "Read", deskHooks: { on: true } });
     expect(on[on.indexOf("--setting-sources") + 1]).toBe("user");
     expect(on[on.indexOf("--settings") + 1]).toBe(GUARD);
+  });
+  test("desk rules that cannot be read with certainty are no rules at all, so desk hooks stay on", () => {
+    expect(readDeskRules(JSON.stringify({ permissions: { deny: ["a"], ask: ["b"], allow: ["c"] }, autoMode: { hard_deny: ["d"] } }))).toEqual({ deny: ["a"], ask: ["b"], autoMode: { hard_deny: ["d"] } });
+    expect(readDeskRules(JSON.stringify({ permissions: { deny: ["a"] } }))).toEqual({ deny: ["a"], ask: [] });
+    for (const bad of [undefined, "", "{", "{}", JSON.stringify({ permissions: { deny: "a" } }), JSON.stringify({ permissions: { deny: ["a"], ask: [1] } }), JSON.stringify({ permissions: { deny: [] }, autoMode: "x" })]) expect(readDeskRules(bad)).toBeUndefined();
   });
 });
 

@@ -20,7 +20,7 @@ import { recordEvent } from "./record.ts";
 import { REPLY_TOOL, THREAD_RULES, buildTurn, isMailToolCall, maskCodes, maskSeenCodes, principalResume, type PrincipalThread, type TurnHistory } from "./thread.ts";
 import { SECURITY_SECTIONS, section, securityProtocolBlock, systemPromptPath } from "../../TOOLS/SecurityText.ts";
 import { RunPool, userLine, type RunMeta } from "./engine.ts";
-import { isLostSession, runArgs as warmRunArgs, runEnv as buildRunEnv, runFingerprint } from "./run-spec.ts";
+import { isLostSession, readDeskRules, runArgs as warmRunArgs, runEnv as buildRunEnv, runFingerprint, type DeskHooks, type DeskRules } from "./run-spec.ts";
 import { CONTINUITY_CONTRACT, DELIVERED_HISTORY, askCheck, completionRepairPrompt, needsCompletionRepair, ownDecisionRepairPrompt, parseAgentEnvelope, plainWordsRepairPrompt, sessionKey, stripMachinery, textSystemPrompt, toolMap, type AskJudge } from "./agent-context.ts";
 import { eventsFromStreamLine, type AgentEvent } from "./progress.ts";
 import { claudeMdImports, STARTUP_FILES, startupPrompt } from "../../TOOLS/StartupContext.ts";
@@ -502,21 +502,21 @@ export function stampInbound(chatKey: string, prompt: string, sentAt: Date, rece
   return stampInboundWith(TIMES, chatKey, prompt, sentAt, receivedAt, CHAT_SETTINGS.read().timesIn);
 }
 
-/** The desk's permissions.deny rules, carried into a run when desk hooks are off (Spike E). */
-export function deskDenyRules(): string[] {
-  try {
-    const deny = JSON.parse(readFileSync(join(LIFEOS_ROOT, "settings.json"), "utf8"))?.permissions?.deny;
-    return Array.isArray(deny) ? deny.filter((r): r is string => typeof r === "string") : [];
-  } catch { return []; }
+/** The desk's rules, carried into a run when desk hooks are off (Spike E); undefined when they cannot be read. */
+export function deskRules(path = join(LIFEOS_ROOT, "settings.json")): DeskRules | undefined {
+  try { return readDeskRules(readFileSync(path, "utf8")); } catch { return undefined; }
 }
 
 /** Relay+ (ISC-11, ISC-32): how a warm run is shaped by the phone settings: the model and effort (Opus at medium by
  *  default) and the desk hooks. textSession turns this into argv; a change reaches the next text, because the argv is
  *  part of the run fingerprint. */
-export function warmOptions(settings: ChatSettings = CHAT_SETTINGS.read()): WarmRunOptions {
+export function warmOptions(settings: ChatSettings = CHAT_SETTINGS.read(), rules: () => DeskRules | undefined = deskRules): WarmRunOptions {
+  const carried = settings.deskHooks ? undefined : rules();
+  // Off needs the rules in hand. Without them the desk's settings load as usual, so no rule is ever lost to a tap.
+  if (!settings.deskHooks && !carried) log("desk_rules_unreadable", { deskHooks: "left on" });
   return {
     ...(settings.model ? { model: settings.model } : {}), ...(settings.effort ? { effort: settings.effort } : {}),
-    deskHooks: settings.deskHooks ? { on: true } : { on: false, deny: deskDenyRules() },
+    deskHooks: carried ? { on: false, rules: carried } : { on: true },
   };
 }
 
@@ -640,7 +640,7 @@ export interface TextSessionInput {
 export interface WarmRunOptions {
   model?: string;
   effort?: string;
-  deskHooks: { on: true } | { on: false; deny: string[] };
+  deskHooks: DeskHooks;
 }
 
 /**
