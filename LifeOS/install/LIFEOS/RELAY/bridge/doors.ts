@@ -18,8 +18,10 @@
  * The program is started directly from the list of words in `command`, never through a shell, with these added:
  * `--source telegram|telegram-voice --message-id <n>` and, when the message is a reply to another message,
  * `--reply-to <n>`. The text of the message replied to, when Telegram sent it, is in the environment as
- * RELAY_DOOR_REPLY_TEXT (RELAY_DOOR_REPLY_FROM_BOT is 1 when the bot wrote it). The program starts in the state
- * folder, with the bridge's own environment.
+ * RELAY_DOOR_REPLY_TEXT (RELAY_DOOR_REPLY_FROM_BOT is 1 when the bot wrote it), without the time line the bridge
+ * puts above its own messages. The program starts in the state folder, with the bridge's own environment, in a
+ * process group of its own: when it runs out of time the bridge stops it together with every program it started,
+ * so nothing it began can finish after the principal was told it failed.
  *
  * Security. A door is a fixed command chosen by the owner of this computer, so it runs outside the texting guard:
  * nothing it does is held for a yes. That is why the list is kept in the bridge's state folder, which the guard
@@ -30,6 +32,7 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { splitReplyStamp } from "./timestamp.ts";
 
 export const DOORS_FILE = "doors.json";
 export const DEFAULT_TIMEOUT_MS = 45_000;
@@ -152,6 +155,25 @@ export interface DoorInput {
   replyFromBot?: boolean;
 }
 
+/** A Telegram message as the bridge's handler describes it to the doors: ids as "<chat>:<message number>". */
+export interface TelegramDoorMessage { text: string; voice: boolean; messageId: string; replyTo?: string; replyText?: string; replyFromBot?: boolean }
+
+/**
+ * A Telegram message as a door is told about it: bare message numbers, and the replied-to message's text without
+ * the time line. The bridge puts that line ("[Fri 18 Dec 2026, 08:10:37 (UTC+00:00)]", then a blank line) above
+ * what it sends, door replies included, and Telegram hands it back as part of the replied-to text. A door has to
+ * see its own earlier reply exactly as it wrote it, or it cannot recognise a swipe-reply to it.
+ */
+export function telegramDoorInput(m: TelegramDoorMessage): DoorInput {
+  const numberOf = (ref: string): string => ref.split(":").pop() ?? ref;
+  return {
+    text: m.text, source: m.voice ? "telegram-voice" : "telegram", messageId: numberOf(m.messageId),
+    ...(m.replyTo ? { replyTo: numberOf(m.replyTo) } : {}),
+    ...(m.replyText !== undefined ? { replyText: splitReplyStamp(m.replyText).text } : {}),
+    ...(m.replyFromBot !== undefined ? { replyFromBot: m.replyFromBot } : {}),
+  };
+}
+
 export type DoorOutcome =
   | { kind: "none" }
   | { kind: "answered"; door: string; reply: string; html: boolean }
@@ -204,6 +226,40 @@ export function parseAnswer(stdout: string): { reply: string; html: boolean } | 
 
 type Ran = { exit: number; stdout: string; stderr: string } | { fault: string; stderr?: string };
 
+// ── stopping a door together with what it started ───────────────────────────────────────────────────────────────
+// Each door is started as the leader of a new process group (macOS and Linux), and the programs it starts stay in
+// that group unless they leave it on purpose. Killing the group therefore stops the door and its helpers at once.
+// Without this, a door stopped for taking too long could leave a helper running that finishes the work after the
+// principal was told the door failed, and sending the message again would then do the work twice.
+const GROUPS = process.platform !== "win32";
+
+function stopDoor(proc: { pid: number; kill: (signal?: number | NodeJS.Signals) => void }): void {
+  if (GROUPS) { try { process.kill(-proc.pid, "SIGKILL"); return; } catch { /* no such group: fall back to the program itself */ } }
+  try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+}
+
+// A program in its own group no longer dies with the bridge when the service is stopped, so while any door is
+// running the bridge listens for the signals that stop it, stops the doors, and then lets the signal do what it
+// would have done anyway. With no door running nothing is listened for and the bridge stops exactly as before.
+const STOP_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"] as const;
+const running = new Set<{ pid: number; kill: (signal?: number | NodeJS.Signals) => void }>();
+const stopAll = (): void => { for (const proc of running) stopDoor(proc); };
+const onSignal: Partial<Record<(typeof STOP_SIGNALS)[number], () => void>> = {};
+function watch(on: boolean): void {
+  if (!GROUPS) return;
+  for (const signal of STOP_SIGNALS) {
+    if (on && !onSignal[signal]) {
+      const handler = (): void => { stopAll(); watch(false); process.kill(process.pid, signal); };
+      onSignal[signal] = handler;
+      process.on(signal, handler);
+    } else if (!on && onSignal[signal]) {
+      process.removeListener(signal, onSignal[signal]!);
+      delete onSignal[signal];
+    }
+  }
+  if (on) process.on("exit", stopAll); else process.removeListener("exit", stopAll);
+}
+
 async function runOne(door: Door, input: DoorInput, opts: RunOptions): Promise<Ran> {
   const argv = [...door.command, "--source", input.source, "--message-id", input.messageId, ...(input.replyTo ? ["--reply-to", input.replyTo] : [])];
   const env: Record<string, string | undefined> = {
@@ -213,10 +269,13 @@ async function runOne(door: Door, input: DoorInput, opts: RunOptions): Promise<R
   };
   let proc: ReturnType<typeof Bun.spawn>;
   try {
-    proc = Bun.spawn(argv, { stdin: new TextEncoder().encode(input.text), stdout: "pipe", stderr: "pipe", env: Object.fromEntries(Object.entries(env).filter((e): e is [string, string] => typeof e[1] === "string")), ...(opts.cwd ? { cwd: opts.cwd } : {}) });
+    proc = Bun.spawn(argv, { stdin: new TextEncoder().encode(input.text), stdout: "pipe", stderr: "pipe", env: Object.fromEntries(Object.entries(env).filter((e): e is [string, string] => typeof e[1] === "string")), ...(opts.cwd ? { cwd: opts.cwd } : {}), ...(GROUPS ? { detached: true } : {}) });
   } catch (e) { return { fault: `it could not be started: ${String((e as Error).message ?? e).slice(0, 120)}` }; }
+  if (running.size === 0) watch(true);
+  running.add(proc);
+  void proc.exited.catch(() => undefined).then(() => { running.delete(proc); if (running.size === 0) watch(false); });
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<"timeout">((done) => { timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* already gone */ } done("timeout"); }, door.timeoutMs); });
+  const timeout = new Promise<"timeout">((done) => { timer = setTimeout(() => { stopDoor(proc); done("timeout"); }, door.timeoutMs); });
   const finished = Promise.all([readCapped(proc.stdout as ReadableStream<Uint8Array>, MAX_OUTPUT_BYTES), readCapped(proc.stderr as ReadableStream<Uint8Array>, 64_000), proc.exited]);
   finished.catch(() => {}); // when the time limit wins the race, a late read error has no one left to tell
   // The race, not the reads, ends the wait: a killed program's child can keep the pipes open long after it.

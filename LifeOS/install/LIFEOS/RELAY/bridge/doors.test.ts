@@ -11,10 +11,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ATTACHMENT_DATA_FRAME, ATTACHMENT_PROMPT_HEAD } from "./attachment-frame.ts";
 import { ConversationStore } from "./conversation.ts";
-import { DEFAULT_TIMEOUT_MS, DoorBook, expandHome, failureLine, main, parseAnswer, parseDoors, readDoors, runDoors, type Door, type DoorInput, type DoorOutcome } from "./doors.ts";
+import { DEFAULT_TIMEOUT_MS, DoorBook, expandHome, failureLine, main, parseAnswer, parseDoors, readDoors, runDoors, telegramDoorInput, type Door, type DoorInput, type DoorOutcome } from "./doors.ts";
 import { handleMessage, type HandlerDependencies, type IncomingMessage } from "./handler.ts";
 import { setSinksForTest } from "./record.ts";
 import { htmlToPlain, mapUpdate, MAX_HTML, TelegramClient } from "./telegram.ts";
+import { stampReply } from "./timestamp.ts";
 
 const restoreSinks = setSinksForTest({ append: () => undefined, alert: () => undefined });
 afterAll(() => restoreSinks());
@@ -38,6 +39,11 @@ if (mode === "not-mine") process.exit(3);
 if (mode === "crash") { console.error("stand-in: something broke"); process.exit(1); }
 if (mode === "garbage") { console.log("this is not JSON"); process.exit(0); }
 if (mode === "hang") { await Bun.sleep(60_000); process.exit(0); }
+// A door that starts a helper program. The helper notes that it started, and two seconds later writes a marker file:
+// the work that must not be finished behind the owner's back once the door has been stopped.
+const helper = (script) => Bun.spawn(["sh", "-c", script, "sh", words[0]], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+if (mode === "helper-then-hang") { helper('echo started > "$1.started"; sleep 2; echo late > "$1"'); await Bun.sleep(60_000); process.exit(0); }
+if (mode === "helper-then-answer") { await helper('echo done > "$1"').exited; console.log(JSON.stringify({ reply: "ok" })); process.exit(0); }
 if (mode === "html") { console.log(JSON.stringify({ reply: words.join(" "), html: true })); process.exit(0); }
 if (mode === "silent") { console.log(JSON.stringify({ reply: "" })); process.exit(0); }
 if (mode === "chatty") { console.log("working on it"); console.log(JSON.stringify({ reply: words.join(" ") })); process.exit(0); }
@@ -234,6 +240,36 @@ describe("offering a message to the doors", () => {
     expect(Date.now() - t0).toBeLessThan(5_000);
     expect(called().map((c) => c.door)).toEqual(["slow"]);
   });
+
+  test("a door stopped for taking too long takes the programs it started with it: their work is never finished afterwards", async () => {
+    const marker = join(dir, "late-work");
+    // First, the helper mechanism itself works: a door that waits for its helper gets the helper's file.
+    expect(await runDoors([door("quick", "helper-then-answer", { words: [join(dir, "done-work")] })], said("x"), logger())).toMatchObject({ kind: "answered" });
+    expect(existsSync(join(dir, "done-work"))).toBe(true);
+    // Now a door that hangs after starting a helper which would write its file two seconds in.
+    const out = await runDoors([door("slow", "helper-then-hang", { timeoutMs: 1_500, words: [marker] })], said("x"), logger());
+    expect(out).toEqual({ kind: "failed", door: "slow", reason: "it gave no answer within 1.5 seconds" });
+    expect(existsSync(`${marker}.started`)).toBe(true); // the helper really was running when the door was stopped
+    await Bun.sleep(2_500);
+    expect(existsSync(marker)).toBe(false);
+  }, 20_000);
+
+  test("stopping the bridge while a door runs stops the door and what it started, and the bridge still stops as the signal says", async () => {
+    const marker = join(dir, "late-work");
+    const runner = join(dir, "runner.ts");
+    writeFileSync(runner, `
+import { runDoors } from ${JSON.stringify(join(import.meta.dir, "doors.ts"))};
+await runDoors([{ name: "slow", command: ["bun", ${JSON.stringify(script)}, "helper-then-hang", ${JSON.stringify(marker)}], timeoutMs: 60_000, repliesOnly: false }], { text: "x", source: "telegram", messageId: "1" }, { log: () => {} });
+`);
+    const proc = Bun.spawn(["bun", runner], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    for (let i = 0; i < 200 && !existsSync(`${marker}.started`); i++) await Bun.sleep(25);
+    expect(existsSync(`${marker}.started`)).toBe(true);
+    proc.kill("SIGTERM");
+    await proc.exited;
+    expect(proc.signalCode).toBe("SIGTERM"); // not swallowed: the process ended the way the signal ends it
+    await Bun.sleep(2_500);
+    expect(existsSync(marker)).toBe(false);
+  }, 20_000);
 
   test("a program that is not there fails the door instead of throwing", async () => {
     const out = await runDoors([{ name: "ghost", command: [join(dir, "no-such-program")], timeoutMs: 1000, repliesOnly: false }], said("x"), logger());
@@ -472,7 +508,7 @@ describe("the handler: who and what reaches a door", () => {
     const file = join(dir, "doors.json");
     const l = logger();
     const book = new DoorBook(file, l.log);
-    const wire: HandlerDependencies["doors"] = (input, hooks) => runDoors(book.doors(), { text: input.text, source: input.voice ? "telegram-voice" : "telegram", messageId: input.messageId.split(":").pop()!, ...(input.replyTo ? { replyTo: input.replyTo.split(":").pop()! } : {}) }, { log: l.log, onStart: hooks.onStart });
+    const wire: HandlerDependencies["doors"] = (input, hooks) => runDoors(book.doors(), telegramDoorInput(input), { log: l.log, onStart: hooks.onStart });
     const b = bridge(notesDoor, { doors: wire });
     // No file yet: the feature is off and the message is the assistant's.
     await handleMessage(...from(ME, typed("note one")), b.deps);
@@ -500,6 +536,40 @@ describe("Telegram: what a door's reply and a swipe-reply need", () => {
     const content: any = m!.message.content;
     expect(content.target).toEqual({ id: "4242:7", space: { id: "Telegram;-;tg:4242" }, text: "kept as note 7", fromBot: true });
     expect(content.content).toEqual({ type: "text", text: "make that tea" });
+  });
+
+  test("the time line the bridge puts above its messages is taken off the replied-to text before a door sees it", () => {
+    const receipt = "📝 kept note 7";
+    const base = { text: "pick that up", voice: false, messageId: "4242:9", replyTo: "4242:7", replyFromBot: true };
+    // As the bridge really stamps a reply, in two time zones, and the exact shape Telegram hands back.
+    for (const stamped of [stampReply(receipt, new Date("2026-12-18T08:10:37Z"), "Europe/London"), stampReply(receipt, new Date("2026-06-03T23:59:59Z"), "Asia/Kolkata"), `[Fri 18 Dec 2026, 08:10:37 (UTC+00:00)]\n\n${receipt}`]) {
+      expect(stamped).not.toBe(receipt);
+      expect(telegramDoorInput({ ...base, replyText: stamped })).toEqual({ text: "pick that up", source: "telegram", messageId: "9", replyTo: "7", replyText: receipt, replyFromBot: true });
+    }
+    // Only the bridge's own line at the very top goes: nothing else is touched.
+    expect(telegramDoorInput({ ...base, replyText: receipt }).replyText).toBe(receipt);
+    expect(telegramDoorInput({ ...base, replyText: `${receipt}\n\n[Fri 18 Dec 2026, 08:10:37 (UTC+00:00)]\n\nmore` }).replyText).toBe(`${receipt}\n\n[Fri 18 Dec 2026, 08:10:37 (UTC+00:00)]\n\nmore`);
+    expect(telegramDoorInput({ ...base, replyText: "[a note in brackets]\n\nbody" }).replyText).toBe("[a note in brackets]\n\nbody");
+    expect(telegramDoorInput({ text: "hello", voice: true, messageId: "4242:10" })).toEqual({ text: "hello", source: "telegram-voice", messageId: "10" });
+  });
+
+  test("a swipe-reply to a door's own stamped message, from Telegram's update to the door program: the door sees its reply as it wrote it", async () => {
+    // What Telegram sends when the owner swipe-replies to a message the bridge sent with its time line on top.
+    const stamped = "[Fri 18 Dec 2026, 08:10:37 (UTC+00:00)]\n\n📝 kept note 7";
+    const [m] = mapUpdate({ update_id: 2, message: { message_id: 12, date: 1, chat: priv, from: { id: 4242, is_bot: false }, text: "pick that up", reply_to_message: { message_id: 11, from: { id: 55, is_bot: true }, text: stamped } } }, client);
+    const file = join(dir, "doors.json");
+    // A replies-only door that takes a reply only when it lands on its own receipt, which it knows by its first character.
+    writeFileSync(file, JSON.stringify([{ name: "notes", repliesOnly: true, command: ["bun", script, "echo"] }]), { mode: 0o600 });
+    const l = logger();
+    const book = new DoorBook(file, l.log);
+    const b = bridge(notesDoor, { doors: (input, hooks) => runDoors(book.doors(), telegramDoorInput(input), { log: l.log, onStart: hooks.onStart }) });
+    await handleMessage({ id: m!.space.id, type: m!.space.type }, m!.message as IncomingMessage, b.deps);
+    expect(called()).toHaveLength(1);
+    expect(called()[0]).toMatchObject({ door: "notes", stdin: "pick that up", flags: ["--source", "telegram", "--message-id", "12", "--reply-to", "11"], replyText: "📝 kept note 7", replyFromBot: "1" });
+    expect(/^\s*📝\s*kept\s+note\s+\d+/u.test(called()[0]!.replyText!)).toBe(true); // a pattern anchored to the start now matches
+    expect(/^\s*📝/u.test(stamped)).toBe(false); // and would not have matched the text as Telegram sent it
+    expect(b.doorSends).toEqual([{ body: "you said: pick that up", html: false }]);
+    expect(b.asked).toEqual([]);
   });
 
   /** A Bot API stand-in: `refuse` answers the first HTML send with Telegram's "can't parse entities". */

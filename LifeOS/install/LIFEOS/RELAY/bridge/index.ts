@@ -20,7 +20,7 @@ import * as textLock from "./textlock.ts";
 const textLockArmed = await textLock.armed();
 import { CHAT_SETTINGS, replyTimeLine, stampInbound, stampOutbound } from "./session.ts";
 import { handleSettingsUpdate, registerCommands } from "./tg-settings.ts";
-import { DoorBook, DOORS_FILE, runDoors, type DoorOutcome } from "./doors.ts";
+import { DoorBook, DOORS_FILE, runDoors, telegramDoorInput, type DoorOutcome } from "./doors.ts";
 import { admit, askDA, confirmIsOpen, enableWarmRuns, forgetSession, heldDisplay, ingestAttachment, invariant, loadConfig, loadEnv, log, onBackgroundReport, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
 import { HELD_ACTION_MARKS, stripTerminalCodes, type IncomingMessage, type MessageSpace } from "./handler.ts";
 import { auditFact, LinqClient, linqVoiceClient, mapEvent, placeReaction, threadIdFor } from "./linq.ts";
@@ -496,7 +496,6 @@ if (transport === "telegram") {
   // Relay+ phrase doors: the owner's own commands (state/doors.json), tried on each of the principal's messages before
   // the assistant. No file, or an empty list, and nothing runs. The file is read again whenever it changes.
   const doorBook = new DoorBook(join(STATE, DOORS_FILE), log);
-  const numberOf = (ref: string): string => ref.split(":").pop() ?? ref;
   const handleTgItem = async (input: Mapped) => {
     let item = input;
     // A group that holds only the principal and this bot is the principal's direct line; any other group stays a
@@ -558,11 +557,9 @@ if (transport === "telegram") {
       },
       // Relay+ phrase doors. The handler offers them only the principal's own direct messages. A door's reply carries
       // the time line like every text sent here, and never the ✅ / ❌ buttons: those belong to the guard's held actions.
-      doors: (input, hooks) => runDoors(doorBook.doors(), {
-        text: input.text, source: input.voice ? "telegram-voice" : "telegram", messageId: numberOf(input.messageId),
-        ...(input.replyTo ? { replyTo: numberOf(input.replyTo) } : {}),
-        ...(input.replyText !== undefined ? { replyText: input.replyText } : {}), ...(input.replyFromBot !== undefined ? { replyFromBot: input.replyFromBot } : {}),
-      }, { log, onStart: hooks.onStart, cwd: STATE }),
+      // On the way back in, telegramDoorInput takes that time line off the replied-to text, so a door sees its own
+      // earlier reply as it wrote it.
+      doors: (input, hooks) => runDoors(doorBook.doors(), telegramDoorInput(input), { log, onStart: hooks.onStart, cwd: STATE }),
       sendDoor: (body, html) => {
         if (!html) return tg.sendText(space.chatId, stampOutbound(space.chatId, body), false);
         const line = replyTimeLine(space.chatId);
