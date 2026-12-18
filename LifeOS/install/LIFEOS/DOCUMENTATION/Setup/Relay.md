@@ -192,6 +192,58 @@ Use this instead of Photon when you have no iPhone. The bridge talks to one Tele
 
 To prove it works, send your bot a text: a 👀 reaction appears within seconds and a reply follows. Then `bun LIFEOS/RELAY/bridge/send.ts "tg:<your id>" "test"` sends a one-way test through the bot. If nothing comes back, read the end of `state/bridge.log` (the command in `LIFEOS/USER/RELAY/state/README.md`); `telegram_conflict_exit` means another program is polling the same bot.
 
+### Phrase doors: your own commands, answered before the assistant
+
+Optional, and off until you turn it on. A **phrase door** is a program on your computer that takes some of your Telegram messages for itself, before the assistant is asked. Use one for things you say often and want done the same way every time, with no model in the middle: "note buy more coffee" filed straight into your notes, "status" answered by a script. Everything a door does not take goes to the assistant exactly as before.
+
+**Turn it on.** Write the list of doors in `LIFEOS/USER/RELAY/state/doors.json` (`state/doors.example.json` is a placeholder copy), and make it yours alone: `chmod 600` on the file. No file, or an empty list `[]`, means no doors and nothing extra runs. The bridge reads the file again whenever it changes, so there is no restart. A door looks like this:
+
+```json
+[
+  { "name": "notes", "match": "^\\s*note\\b", "flags": "i", "command": ["bun", "~/bin/notes-door.ts"] }
+]
+```
+
+| Key | Meaning |
+|---|---|
+| `name` | A short word for this door. It appears in the log and in the message you get if the door breaks. |
+| `command` | The program to run, as a list of words with the program first. It is started directly, not through a shell, so pipes, `&&` and quotes mean nothing here. `~` and `$HOME` at the start of a word become your home folder. |
+| `match` | Optional. A regular expression (a text pattern) tried on your message first. When it does not match, the program is never started, so ordinary messages cost nothing. Without it, the door is asked about every message. |
+| `flags` | Optional, with `match`: any of `i` (ignore upper and lower case), `m`, `s`, `u`. |
+| `timeoutMs` | Optional. How long the program may take, in milliseconds. 45000 (45 seconds) when left out. |
+| `repliesOnly` | Optional. `true` makes the door run only when your message is a reply to an earlier message (a swipe-reply on a phone). |
+
+Doors are tried in the order they are written, and the first one to answer wins.
+
+**What a door program must do.** The bridge gives it your message on standard input, exactly as you typed it, or the transcript when you sent a voice note. It adds these words to the command: `--source telegram` (or `--source telegram-voice`), `--message-id <number>`, and, when your message is a reply, `--reply-to <number of the message you replied to>`. For a reply, the text of that earlier message is in the environment variable `RELAY_DOOR_REPLY_TEXT` when Telegram sent it, and `RELAY_DOOR_REPLY_FROM_BOT` is `1` when the bot wrote it. The program runs as you, with the bridge's own environment; the bridge does not put the keys from `.env` into that, so a door that needs a key reads it for itself. It starts in the bridge's state folder (`LIFEOS/USER/RELAY/state`), so give full paths to any file it reads or writes. The program answers with its exit code:
+
+| The program ends with | What the bridge does |
+|---|---|
+| Exit code 3 | "Not mine." The next door is tried. After the last door, the assistant gets the message as usual. |
+| Exit code 0, printing `{ "reply": "…" }` | Sends you `reply`. The assistant never sees the message. Add `"html": true` and the reply is sent as Telegram HTML (`<b>`, `<i>`, `<code>`, `<a href>`) with link previews off. An empty `reply` means the program has already answered you itself, and the bridge sends nothing. |
+| Anything else: another exit code, no answer in time, or output that is not that JSON | The door has failed. You get one line saying which door failed and that your message was not passed on to anything else, and the assistant is **not** asked. Your message is still in the chat to send again. The bridge does not guess whether the program half-finished its work. |
+
+A complete door in TypeScript, saved as `~/bin/notes-door.ts`:
+
+```ts
+import { appendFileSync } from "node:fs";
+import { homedir } from "node:os";
+
+const text = (await Bun.stdin.text()).trim();
+const note = text.replace(/^\s*note\b[\s:,.-]*/i, "");
+if (note === text) process.exit(3);            // did not start with "note": not mine
+appendFileSync(`${homedir()}/notes.txt`, `${new Date().toISOString()} ${note}\n`);
+console.log(JSON.stringify({ reply: `Noted: ${note}` }));
+```
+
+**Try it without your phone.** `bun LIFEOS/RELAY/bridge/doors.ts check` reads the file as the bridge does and lists the doors, or says what is wrong with it. `bun LIFEOS/RELAY/bridge/doors.ts try note buy more coffee` runs the doors on a message and shows what would be sent. Nothing goes to Telegram, but the door's program really runs.
+
+**Who can reach a door.** Only you, on your own direct line: the sender must be your own `tg:` handle (Ring 0), writing to the bot directly. A contact in `chatFrom` never reaches a door, and neither does a group with other people in it, whoever is speaking. (The group from step 8, which holds only you and the bot, is your direct line in another window, so doors work there too, until anyone else joins.) Typed text and voice notes are offered; photos, files and reactions are not. A door sees a message only after the lock has let it through: while the line is locked nothing reaches a door, and a passphrase or a yes or no to a held action goes to the guard, never to a door. A message that arrives while the assistant is still working on your last one waits its turn like any other, so a door does not jump the queue.
+
+**Security: read this before adding a door.** A door runs **outside the texting guard**. The guard exists because a model reads text that other people wrote and might be talked into something; it holds risky actions for your yes. A door has no model in it: it is a fixed command that you chose, started with your own words as its input, so nothing it does is held for a yes, and the guard's rules, the countersign and Security Rings do not apply to what the program does. That is the point of a door, and it is also the risk, so three things keep it safe. First, the list lives in the bridge's state folder, which the guard already refuses to let a texting session write: the assistant cannot add or change a door from a text, by any tool, so a door is added only by you at the computer (a terminal session). Second, the bridge refuses the file unless it is a plain file owned by you that no other user can write; a file it refuses turns doors off and is logged as `doors_config_invalid`. Third, the bridge never passes your message through a shell, so nothing in a message can become a command. What the guard does not watch is the program itself and any file it reads: keep door programs somewhere a texting session cannot write either, and give a door only work you would be happy for anyone holding your unlocked phone to set off with a text. A door's reply is sent to you with the same secret redaction as any other reply.
+
+**The log.** Each door that runs writes one `door` line to `state/bridge.log` with its name, how it ended (`answered`, `not_mine` or `failed`), how long it took and, for a failure, the reason and the end of the program's error output. Your message and the reply are never logged there. A door's message and reply are also kept out of the conversation the assistant remembers.
+
 ## Prove it works
 
 ```bash

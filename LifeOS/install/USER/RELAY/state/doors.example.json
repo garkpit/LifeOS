@@ -1,0 +1,24 @@
+[
+  {
+    "_provenance": "template",
+    "_comment": "Every value here is made up, and nothing reads this example file. Phrase doors are your own commands on the Telegram line: a program on this computer that takes some of your messages before the assistant is asked. To use them, copy this file to doors.json in this folder (mode 0600), point each command at a program of your own, and delete the doors you do not want. A key that starts with _ is a note and is ignored. The whole contract is in LIFEOS/DOCUMENTATION/Setup/Relay.md § Phrase doors. Check your file with: bun LIFEOS/RELAY/bridge/doors.ts check",
+    "name": "replies",
+    "_about": "Runs only when your message is a reply to an earlier message. Listed first so that a reply to one of your own notices is handled before the word doors below look at it.",
+    "repliesOnly": true,
+    "command": ["bun", "~/bin/reply-door.ts"],
+    "timeoutMs": 60000
+  },
+  {
+    "name": "notes",
+    "_about": "Takes any message that starts with the word note, typed or spoken, and files it. The pattern is a cheap first look: a message that does not match never starts the program.",
+    "match": "^\\s*note\\b",
+    "flags": "i",
+    "command": ["bun", "~/bin/notes-door.ts"]
+  },
+  {
+    "name": "status",
+    "_about": "No pattern, so it is asked about every message that the doors above did not take. It exits with code 3 for anything that is not its own, and the assistant then answers as usual.",
+    "command": ["$HOME/bin/status-door", "--short"],
+    "timeoutMs": 10000
+  }
+]

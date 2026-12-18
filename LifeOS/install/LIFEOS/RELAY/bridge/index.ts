@@ -20,6 +20,7 @@ import * as textLock from "./textlock.ts";
 const textLockArmed = await textLock.armed();
 import { CHAT_SETTINGS, replyTimeLine, stampInbound, stampOutbound } from "./session.ts";
 import { handleSettingsUpdate, registerCommands } from "./tg-settings.ts";
+import { DoorBook, DOORS_FILE, runDoors, type DoorOutcome } from "./doors.ts";
 import { admit, askDA, confirmIsOpen, enableWarmRuns, forgetSession, heldDisplay, ingestAttachment, invariant, loadConfig, loadEnv, log, onBackgroundReport, pinnedAllowFrom, safeHistoryText, serviceRatchet, STATE, CONFIG } from "./session.ts";
 import { HELD_ACTION_MARKS, stripTerminalCodes, type IncomingMessage, type MessageSpace } from "./handler.ts";
 import { auditFact, LinqClient, linqVoiceClient, mapEvent, placeReaction, threadIdFor } from "./linq.ts";
@@ -153,6 +154,9 @@ interface TransportOps {
   stampPrompt?: (prompt: string) => string;
   voiceMode?: () => "off" | "on" | "once";
   voiceOnceUsed?: () => void;
+  /** Relay+ phrase doors (doors.ts): the principal's own commands, tried before the assistant (Telegram). */
+  doors?: (input: { text: string; voice: boolean; messageId: string; replyTo?: string; replyText?: string; replyFromBot?: boolean }, hooks: { onStart: () => void }) => Promise<DoorOutcome>;
+  sendDoor?: (body: string, html: boolean) => Promise<{ id: string; timestamp?: Date } | undefined>;
 }
 
 // Never await a task here: the loop must keep receiving so a follow-up, a "stop", or a second
@@ -222,6 +226,8 @@ function handleDispatch(space: MessageSpace, message: IncomingMessage, ops: Tran
       ...(ops.stampPrompt ? { stampPrompt: ops.stampPrompt } : {}),
       ...(ops.voiceMode ? { voiceMode: ops.voiceMode } : {}),
       ...(ops.voiceOnceUsed ? { voiceOnceUsed: ops.voiceOnceUsed } : {}),
+      ...(ops.doors ? { doors: ops.doors } : {}),
+      ...(ops.sendDoor ? { sendDoor: ops.sendDoor } : {}),
       send: ops.send,
       remoteLinks,
       typing: ops.typing, log,
@@ -487,6 +493,10 @@ if (transport === "telegram") {
     lanes.run(merged.space.chatId, () => handleTgItem(merged));
   };
   const lanes = new ChatLanes((error) => log("loop_error", { error: String(error).slice(0, 500) }));
+  // Relay+ phrase doors: the owner's own commands (state/doors.json), tried on each of the principal's messages before
+  // the assistant. No file, or an empty list, and nothing runs. The file is read again whenever it changes.
+  const doorBook = new DoorBook(join(STATE, DOORS_FILE), log);
+  const numberOf = (ref: string): string => ref.split(":").pop() ?? ref;
   const handleTgItem = async (input: Mapped) => {
     let item = input;
     // A group that holds only the principal and this bot is the principal's direct line; any other group stays a
@@ -545,6 +555,18 @@ if (transport === "telegram") {
       sendVoice: async (body) => {
         const { buffer, mimeType } = await synthesizeSpeech(body);
         return tg.sendFile("sendVoice", space.chatId, new Uint8Array(buffer), "voice.mp3", mimeType);
+      },
+      // Relay+ phrase doors. The handler offers them only the principal's own direct messages. A door's reply carries
+      // the time line like every text sent here, and never the ✅ / ❌ buttons: those belong to the guard's held actions.
+      doors: (input, hooks) => runDoors(doorBook.doors(), {
+        text: input.text, source: input.voice ? "telegram-voice" : "telegram", messageId: numberOf(input.messageId),
+        ...(input.replyTo ? { replyTo: numberOf(input.replyTo) } : {}),
+        ...(input.replyText !== undefined ? { replyText: input.replyText } : {}), ...(input.replyFromBot !== undefined ? { replyFromBot: input.replyFromBot } : {}),
+      }, { log, onStart: hooks.onStart, cwd: STATE }),
+      sendDoor: (body, html) => {
+        if (!html) return tg.sendText(space.chatId, stampOutbound(space.chatId, body), false);
+        const line = replyTimeLine(space.chatId);
+        return tg.sendHtml(space.chatId, line ? `${line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}\n\n${body}` : body);
       },
     });
   };

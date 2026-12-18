@@ -321,7 +321,7 @@ export type InboundAttachment = { name?: string; mimeType?: string; size?: numbe
  * to the session) and build the prompt that points the DA at it. The filename is sender-controlled text, so it
  * never reaches the prompt raw; only a sanitized extension survives.
  */
-export async function ingestAttachment(sender: string, att: InboundAttachment & { more?: InboundAttachment[] }, caption = ""): Promise<{ prompt: string; path: string; bytes: number; voice?: boolean }> {
+export async function ingestAttachment(sender: string, att: InboundAttachment & { more?: InboundAttachment[] }, caption = ""): Promise<{ prompt: string; path: string; bytes: number; voice?: boolean; /** Relay+ phrase doors: a voice note's words alone, without the frame the prompt puts round them. */ transcript?: string }> {
   mkdirSync(INBOX, { recursive: true, mode: 0o700 });
   const channel = sender.startsWith("tg:") ? "Telegram" : "iMessage";
   // Several files sent in one message (a Telegram album; index.ts joins them) are one turn, so the DA reads all of
@@ -356,7 +356,7 @@ export async function ingestAttachment(sender: string, att: InboundAttachment & 
     log("voice_transcribed", { chars: transcript.length });
     return {
       prompt: `[The principal sent a voice message; this is its transcript:]\n${transcript}\n[Answer it like any text.]`,
-      path, bytes: buf.length, voice: true,
+      path, bytes: buf.length, voice: true, transcript,
     };
   }
   let finalPath = path;

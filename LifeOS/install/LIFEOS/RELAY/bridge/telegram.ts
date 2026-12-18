@@ -137,7 +137,7 @@ export function mapUpdate(u: Update, client: Pick<TelegramClient, "username" | "
     const content = messageContent(m, client);
     if (!content) return [];
     const wrapped = m.reply_to_message?.message_id
-      ? { type: "reply", target: { id: `${chatId}:${m.reply_to_message.message_id}`, space: { id: space.id } }, content }
+      ? { type: "reply", target: { id: `${chatId}:${m.reply_to_message.message_id}`, space: { id: space.id }, ...repliedTo(m.reply_to_message) }, content }
       : content;
     return [{ space, message: { id: `${chatId}:${m.message_id}`, sender: { id: sender, service: TG_SERVICE }, direction: "inbound", timestamp: at(m.date), content: wrapped } }];
   }
@@ -154,6 +154,16 @@ export function mapUpdate(u: Update, client: Pick<TelegramClient, "username" | "
     return [reaction(r.chat, r.user.id, r.message_id, added.emoji, u.update_id, at(r.date))];
   }
   return [];
+}
+
+/**
+ * Relay+ phrase doors: what the replied-to message said and whether the bot wrote it, as Telegram sent it with the
+ * reply. Only doors.ts reads these (a door may act on a reply to one of its own receipts); the handler and the
+ * assistant's prompt use the target's id alone, as before.
+ */
+function repliedTo(r: Update): { text?: string; fromBot?: boolean } {
+  const said = typeof r?.text === "string" ? r.text : typeof r?.caption === "string" ? r.caption : undefined;
+  return { ...(said ? { text: said.slice(0, 4096) } : {}), ...(r?.from ? { fromBot: r.from.is_bot === true } : {}) };
 }
 
 function reaction(chat: { id: number | string; type?: string }, userId: number, messageId: number, emoji: string, updateId: unknown, when: Date): Mapped {
@@ -275,6 +285,17 @@ export function textPieces(body: string, rich: boolean): { text: string; entitie
       .map((d) => ({ type: "bold", offset: d.range[0] - piece.start, length: d.range[1] - d.range[0] }));
     return { text: piece.text, entities };
   });
+}
+
+/** Telegram's own limit for one message; HTML is sent whole or not at all, because a cut could fall inside a tag. */
+export const MAX_HTML = 4096;
+
+/** Telegram HTML as readable plain text: a link keeps its address, other tags go, and the four entities are decoded. */
+export function htmlToPlain(html: string): string {
+  return html
+    .replace(/<a\s[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, (_all, href: string, label: string) => (label.trim() && label.trim() !== href ? `${label} (${href})` : href))
+    .replace(/<\/?[a-z][^>]*>/gi, "")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&amp;/g, "&");
 }
 
 export function splitText(text: string, max: number): { text: string; start: number }[] {
@@ -446,6 +467,25 @@ export class TelegramClient {
    */
   async sendText(chatId: string, body: string, rich: boolean, replyMarkup?: Record<string, unknown>, replyToMessageId?: number): Promise<{ id: string; timestamp: Date }> {
     return this.replaceText(chatId, undefined, body, rich, replyMarkup, replyToMessageId);
+  }
+
+  /**
+   * Relay+ phrase doors: a text in Telegram's HTML (bold, links, code), with link previews off. It goes as one
+   * message. When Telegram refuses it (HTML it cannot read, or more than one message holds), the same words go as
+   * plain text instead, split as usual, and `telegram_html_refused` is logged: a plain reply beats none.
+   */
+  async sendHtml(chatId: string, html: string): Promise<{ id: string; timestamp: Date }> {
+    if (html.length <= MAX_HTML) {
+      try {
+        const sent = await this.call<{ message_id: number; date: number }>("sendMessage", { chat_id: chatId, text: html, parse_mode: "HTML", link_preview_options: { is_disabled: true } });
+        if (typeof sent?.message_id !== "number") throw new Error("telegram sendMessage returned no message");
+        return { id: `${chatId}:${sent.message_id}`, timestamp: at(sent.date) };
+      } catch (error) {
+        if (!(error instanceof TelegramCallError) || error.kind !== "refused") throw error;
+        this.log("telegram_html_refused", { error: error.message.slice(0, 160) });
+      }
+    } else this.log("telegram_html_refused", { error: `${html.length} characters is more than one message holds` });
+    return this.sendText(chatId, htmlToPlain(html), false);
   }
 
   /**

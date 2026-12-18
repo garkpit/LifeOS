@@ -13,6 +13,7 @@ import { daName, identify, principalName, recordableId, UNKNOWN_ID, UNKNOWN_SEND
 import type { ConversationMessage } from "./conversation.ts";
 import { alertText, ASK_TEXT, emailAlert, LOCK_PROMPT, MISS_PROMPT, screenOffText, UNLOCKED, type Attempt, type LockAlert, type Reason, type ScreenResult } from "./textlock.ts";
 import type { ReplyStreamLike } from "./stream.ts";
+import { failureLine, type DoorOutcome } from "./doors.ts";
 
 export interface IncomingMessage {
   id: string;
@@ -64,7 +65,7 @@ export interface HandlerDependencies {
   statusLine?: StatusWriter;
   /** `who` is the sender resolved to a person (Relay ISC-423, ISC-426); the persona sees the name, never the handle. */
   chat?: (sender: string, history: string, body: string, who: Speaker) => Promise<{ text: string }>;
-  attachment: (sender: string, content: any) => Promise<{ prompt: string; voice?: boolean }>;
+  attachment: (sender: string, content: any) => Promise<{ prompt: string; voice?: boolean; /** A voice note's words alone (phrase doors read these, not the framed prompt). */ transcript?: string }>;
   send: (body: string, rich: boolean) => Promise<{ id: string; timestamp?: Date } | undefined>;
   /** Relay+ (ISC-23): a reply that streams in as it is written, on a transport that can edit messages (Telegram). */
   stream?: () => ReplyStreamLike;
@@ -109,6 +110,12 @@ export interface HandlerDependencies {
   namesDA?: (text: string) => boolean;
   /** Work ISA F6/F4: the principal's own direct thread only. A text that asks for a card, or answers a board notice, is handled here and returns its reply; null falls through to the normal turn. */
   workCard?: (sender: string, thread: string, text: string, opts: { swipeReply: boolean }) => Promise<{ reply: string } | null>;
+  /** Relay+ phrase doors (doors.ts): the principal's own commands, offered each of their direct messages (typed, or a
+   *  voice note's transcript) after the lock screen and admission and before the assistant. `none` falls through to the
+   *  normal turn. Absent, there are no doors. `replyTo` and `messageId` are the transport's ids, as the handler has them. */
+  doors?: (input: { text: string; voice: boolean; messageId: string; replyTo?: string; replyText?: string; replyFromBot?: boolean }, hooks: { onStart: () => void }) => Promise<DoorOutcome>;
+  /** Sends a door's reply: as the transport's HTML when `html` is set, plain otherwise. Absent, it goes through `send`. */
+  sendDoor?: (body: string, html: boolean) => Promise<{ id: string; timestamp?: Date } | undefined>;
   /** Relay F46: the text line locks on a screened injection, gibberish or second voice, and the call passphrase reopens it
    *  (textlock.ts). Absent, nothing is screened. */
   lock?: TextLockDeps;
@@ -250,6 +257,8 @@ export function withOutboundRedaction(d: HandlerDependencies): HandlerDependenci
     ...d,
     send: (body, rich) => d.send(stripTerminalCodes(redactSecrets(body)), rich),
     ...(d.sendVoice ? { sendVoice: (text: string) => d.sendVoice!(stripTerminalCodes(redactSecrets(text))) } : {}),
+    // Relay+ phrase doors: a door's reply is outbound text like any other.
+    ...(d.sendDoor ? { sendDoor: (body: string, html: boolean) => d.sendDoor!(stripTerminalCodes(redactSecrets(body)), html) } : {}),
     // Relay+: a streamed reply is outbound text from its first edit, so every preview, final and note is redacted too.
     ...(d.stream ? { stream: () => redactedStream(d.stream!()) } : {}),
   };
@@ -387,6 +396,19 @@ function recordedTurn(space: MessageSpace, message: IncomingMessage, deps: Handl
       const r = await deps.sendVoice!(body);
       sent++;
       recordEvent("lib:relay", "voice_out", { turn: message.id, thread: space.id, ...person, text: maskSeenCodes(body, seenCodes) });
+      return r;
+    } } : {}),
+    // Relay+ phrase doors: a door's reply is on the record like any text sent back, and a door that answered in its
+    // own way (an empty reply) still counts as an answer, so the turn is never recorded as unanswered.
+    ...(deps.sendDoor ? { sendDoor: async (body: string, html: boolean) => {
+      const r = await deps.sendDoor!(body, html);
+      sent++;
+      recordEvent("lib:relay", "text_out", { turn: message.id, thread: space.id, ...person, rich: html, door: true, text: body });
+      return r;
+    } } : {}),
+    ...(deps.doors ? { doors: async (input: Parameters<NonNullable<HandlerDependencies["doors"]>>[0], hooks: { onStart: () => void }) => {
+      const r = await deps.doors!(input, hooks);
+      if (r.kind === "answered" && !r.reply.trim()) sent++;
       return r;
     } } : {}),
   };
@@ -683,6 +705,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   }
   let body = content?.type === "text" ? content.text : content?.type === "markdown" ? content.markdown : "";
   let voiceIn = false;
+  /** Relay+ phrase doors: the words of a voice note, as transcribed, without the frame the prompt puts round them. */
+  let heard: string | undefined;
   // Tex F22 ISC-343: codes this turn read from mail. The conversation record (which the thread log ingests) holds
   // the text with them masked; the text sent to the principal is unchanged.
   let seenCodes: readonly string[] = [];
@@ -774,6 +798,7 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   if (content?.type === "attachment" || content?.type === "voice") {
     try {
       const attachment = await d.attachment(sender, content); body = attachment.prompt; voiceIn = attachment.voice === true;
+      if (voiceIn && typeof attachment.transcript === "string") heard = attachment.transcript;
       // Relay F21 ISC-284: the transcript or file text is what was said, so it goes on the record under the same rule.
       recordEvent("lib:relay", "attachment_text", { turn: message.id, thread: space.id, voice: voiceIn, text: d.safeHistoryText && !d.safeHistoryText(body) ? OMITTED : body });
       // A file never puts its own text in the prompt: session.ts ingestAttachment returns only our pointer template (the
@@ -804,6 +829,32 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   if ("reply" in gate) { await send(gate.reply); d.store.finishReply(sender, space.id, message.id); d.log("replied", { sender, ring: 0, chars: gate.reply.length, gated: true }); return; }
   // A text that ended an open confirm without a yes: say so before answering it, never drop the hold silently (public discussion #2670).
   if (gate.notice) { await send(gate.notice, false, "status"); d.log("confirm_notice", { sender, chars: gate.notice.length }); }
+  // Relay+ phrase doors (doors.ts): the principal's own commands. Offered only here: the sender is the principal on
+  // their own direct line (contacts and groups returned above), the text has passed the lock screen (a voice note's
+  // transcript too), and admission has run and left the text as it was, so a passphrase or an answer to a held action
+  // never reaches a door. A spoken call turn sets off none of the bridge's shortcuts (ISC-1375). A door's message is
+  // not put to the assistant and is not written into the conversation the assistant reads.
+  const said = voiceIn ? heard : (content?.type === "text" || content?.type === "markdown") ? body : undefined;
+  if (principal && !spokenTurn && d.doors && typeof said === "string" && said.trim() && gate.prompt === body) {
+    const target = message.content?.type === "reply" ? message.content.target : undefined;
+    let door: DoorOutcome;
+    try {
+      door = await d.doors(
+        { text: said, voice: voiceIn, messageId: message.id, ...(replyTo ? { replyTo, ...(typeof target?.text === "string" ? { replyText: target.text } : {}), ...(typeof target?.fromBot === "boolean" ? { replyFromBot: target.fromBot } : {}) } : {}) },
+        { onStart: () => { void d.typing("start").catch(() => {}); } },
+      );
+    } catch (e) { door = { kind: "failed", door: "doors", reason: errorText(e) }; }
+    if (door.kind !== "none") {
+      const answer = door.kind === "answered" ? door.reply : failureLine(door.door, door.reason);
+      const html = door.kind === "answered" && door.html;
+      try { if (answer.trim()) await (d.sendDoor ? d.sendDoor(answer, html) : d.send(answer, false)); }
+      catch (e) { d.log("door_reply_failed", { door: door.door, error: errorText(e) }); }
+      d.store.finishReply(sender, space.id, message.id);
+      d.log("door_handled", { door: door.door, outcome: door.kind, chars: answer.length });
+      void d.typing("stop").catch(() => {});
+      return;
+    }
+  }
   // Work ISA F6/F4: "put this on the board: ..." and replies to board notices, from the principal's own thread only.
   if (principal && !spokenTurn && d.workCard && (content?.type === "text" || content?.type === "markdown") && gate.prompt === body) {
     let card: { reply: string } | null = null;
